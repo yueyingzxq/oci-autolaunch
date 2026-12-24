@@ -85,6 +85,47 @@ def _get_attr(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def compute_remaining_targets(
+    preset_targets: Sequence[TargetSpec],
+    existing_free_instances: Sequence[Any],
+) -> tuple[list[TargetSpec], list[str]]:
+    """Filter out preset slots already fulfilled by existing Always Free instances.
+
+    Returns (remaining_targets, skipped_notes).
+    """
+    available = list(existing_free_instances)
+    consumed: set[int] = set()
+    remaining: list[TargetSpec] = []
+    skipped: list[str] = []
+
+    for tgt in preset_targets:
+        matched_idx: int | None = None
+        for idx, inst in enumerate(available):
+            if idx in consumed:
+                continue
+            shape = str(_get_attr(inst, "shape", ""))
+            if shape != tgt.shape:
+                continue
+            if shape == AMD_FREE_SHAPE:
+                matched_idx = idx
+                break
+            if shape == ARM_SHAPE:
+                ocpus = float(_get_attr(inst, "ocpus", 0.0) or 0.0)
+                mem = float(_get_attr(inst, "memory_in_gbs", 0.0) or 0.0)
+                if ocpus + 1e-6 >= tgt.ocpus and mem + 1e-6 >= tgt.memory_in_gbs:
+                    matched_idx = idx
+                    break
+
+        if matched_idx is not None:
+            consumed.add(matched_idx)
+            inst_name = str(_get_attr(available[matched_idx], "display_name", tgt.display_name))
+            skipped.append(f"跳过 {tgt.display_name} ({tgt.shape})：已有免费实例 {inst_name}")
+        else:
+            remaining.append(tgt)
+
+    return remaining, skipped
+
+
 def validate_free_tier_targets(
     targets: Sequence[Any],
     existing_free_instances: Sequence[Any] | None = None,

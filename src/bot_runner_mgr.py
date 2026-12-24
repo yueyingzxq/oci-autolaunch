@@ -1,4 +1,4 @@
-"""Orchestrates Scheme-B temporary paid AMD jump hosts with multi-user isolation and auto network setup."""
+"""Orchestrates Scheme-B temporary paid AMD jump hosts with trial-credit check and free-only quota accounting."""
 
 from __future__ import annotations
 
@@ -10,15 +10,21 @@ from typing import Any, Callable
 from .bot_store import AccountStore
 from .cloud_init import DEFAULT_CODE_ARCHIVE_URL, generate_runner_cloud_init
 from .config import InstanceConfig
+from .oci_billing import check_trial_credit_eligibility
 from .oci_client import OciClientWrapper
 from .oci_network import ensure_public_network_ready, inspect_public_network
-from .presets import FREE_SHAPES, get_preset, validate_free_tier_targets
+from .presets import (
+    FREE_SHAPES,
+    compute_remaining_targets,
+    get_preset,
+    validate_free_tier_targets,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class RunnerManager:
-    """Validates Always Free quotas, prepares public networking, launches jump hosts, and terminates them."""
+    """Validates trial credits & Always Free quotas, prepares networking, launches & terminates jump hosts."""
 
     def __init__(
         self,
@@ -43,10 +49,9 @@ class RunnerManager:
         self, owner_id: int | str, account_name: str
     ) -> dict[str, Any]:
         acc, client = self._get_client(owner_id, account_name)
-        info = client.discover_resources(
+        return client.discover_resources(
             shape="VM.Standard.A1.Flex", compartment_id=acc["tenancy"]
         )
-        return info
 
     def prepare_account_network(
         self, owner_id: int | str, account_name: str
@@ -64,7 +69,7 @@ class RunnerManager:
     def check_account_free_quota(
         self, owner_id: int | str, account_name: str, preset_key: str
     ) -> dict[str, Any]:
-        """Inspect live OCI instances, boot volumes, and public network readiness (read-only)."""
+        """Inspect trial credit/30-day eligibility, free-only quota, and public network readiness."""
         preset = get_preset(preset_key)
         acc, client = self._get_client(owner_id, account_name)
         tenancy = acc["tenancy"]
@@ -72,9 +77,18 @@ class RunnerManager:
             shape="VM.Standard.A1.Flex", compartment_id=tenancy
         )
         ads = discovered.get("availability_domains") or []
+        errors: list[str] = []
+        warnings: list[str] = []
 
+        # 1. Trial credit / 30-day account age verification
+        trial = check_trial_credit_eligibility(client)
+        if not trial["eligible"]:
+            errors.append(trial["error"])
+
+        # 2. Read-only network check
         net_status = inspect_public_network(client, tenancy)
 
+        # 3. Separate Always Free instances vs paid/trial instances (including jump hosts)
         active_instances = client.list_active_instances(tenancy)
         known_runner_ids = {
             r.get("instance_id")
@@ -83,31 +97,90 @@ class RunnerManager:
         }
 
         existing_free: list[dict[str, Any]] = []
+        existing_paid: list[dict[str, Any]] = []
         runner_count = 0
         for inst in active_instances:
             name = str(inst.get("display_name", ""))
-            if inst.get("id") in known_runner_ids or name.startswith("oci-runner-"):
+            is_runner = inst.get("id") in known_runner_ids or name.startswith("oci-runner-")
+            if is_runner:
                 runner_count += 1
-                continue
-            if inst.get("shape") in FREE_SHAPES:
+                existing_paid.append(inst)
+            elif inst.get("shape") in FREE_SHAPES:
                 existing_free.append(inst)
+            else:
+                existing_paid.append(inst)
 
-        total_bv_gb = 0
+        # 4. Accurate boot-volume accounting: ONLY count free instances' attached boot volumes
+        bv_sizes: dict[str, int] = {}
+        inst_to_bv: dict[str, str] = {}
+        has_attachment_map = False
         try:
             for ad in ads:
                 for bv in client.list_boot_volumes(tenancy, ad):
-                    total_bv_gb += int(bv.get("size_in_gbs", 0) or 0)
+                    bv_sizes[str(bv["id"])] = int(bv.get("size_in_gbs", 0) or 0)
+                if hasattr(client, "list_boot_volume_attachments"):
+                    for att in client.list_boot_volume_attachments(tenancy, ad):
+                        inst_to_bv[str(att["instance_id"])] = str(att["boot_volume_id"])
+                    has_attachment_map = True
         except Exception as exc:
-            logger.warning("查询启动卷总量失败，按已有免费实例数估算: %s", exc)
-            total_bv_gb = (len(existing_free) + runner_count) * 50
+            logger.warning("查询启动卷详情失败，按实例数估算免费存储: %s", exc)
 
-        existing_free_storage_gb = max(0, total_bv_gb - runner_count * self.runner_boot_volume_gb)
-        errors = validate_free_tier_targets(
-            preset.targets,
-            existing_free_instances=existing_free,
-            existing_free_storage_gb=existing_free_storage_gb,
+        existing_free_storage_gb = 0
+        paid_storage_gb = 0
+        attached_bv_ids: set[str] = set()
+
+        for inst in existing_free:
+            iid = str(inst.get("id", ""))
+            bv_id = inst_to_bv.get(iid)
+            if bv_id and bv_id in bv_sizes:
+                existing_free_storage_gb += bv_sizes[bv_id]
+                attached_bv_ids.add(bv_id)
+            else:
+                existing_free_storage_gb += 50
+
+        for inst in existing_paid:
+            iid = str(inst.get("id", ""))
+            bv_id = inst_to_bv.get(iid)
+            if bv_id and bv_id in bv_sizes:
+                paid_storage_gb += bv_sizes[bv_id]
+                attached_bv_ids.add(bv_id)
+
+        if not has_attachment_map and existing_paid and bv_sizes:
+            # Best-effort fallback when attachment listing isn't available
+            paid_storage_gb = max(0, sum(bv_sizes.values()) - existing_free_storage_gb)
+
+        non_runner_paid_count = max(0, len(existing_paid) - runner_count)
+        if non_runner_paid_count > 0:
+            size_note = f"（共 {paid_storage_gb} GB 启动卷）" if paid_storage_gb else ""
+            warnings.append(
+                f"检测到 {non_runner_paid_count} 台付费/赠金实例{size_note}，"
+                "已从 Always Free 额度中排除；抢满免费机后请及时销毁并删盘。"
+            )
+
+        orphan_bvs = [
+            bv_id for bv_id in bv_sizes if has_attachment_map and bv_id not in attached_bv_ids
+        ]
+        if orphan_bvs:
+            orphan_gb = sum(bv_sizes[bid] for bid in orphan_bvs)
+            warnings.append(
+                f"检测到 {len(orphan_bvs)} 块未挂载的孤儿启动卷（共 {orphan_gb} GB），"
+                "建议在控制台核对清理以免占用额度。"
+            )
+
+        # 5. Compute remaining unfulfilled Always Free targets
+        effective_targets, skipped_notes = compute_remaining_targets(
+            preset.targets, existing_free
         )
-        warnings: list[str] = []
+        if not effective_targets:
+            errors.append("该账号已满足所选预设的全部免费额度（免费实例已满配），无需再抢机。")
+        else:
+            errors.extend(
+                validate_free_tier_targets(
+                    effective_targets,
+                    existing_free_instances=existing_free,
+                    existing_free_storage_gb=existing_free_storage_gb,
+                )
+            )
 
         if not ads:
             errors.append("未找到任何可用区 (AD)")
@@ -134,11 +207,16 @@ class RunnerManager:
             "ads": ads,
             "subnet": net_status.get("subnet"),
             "network": net_status,
+            "trial": trial,
             "runner_shape": runner_shape,
             "existing_free_count": len(existing_free),
             "existing_free_storage_gb": existing_free_storage_gb,
+            "existing_paid_count": len(existing_paid),
+            "existing_paid_storage_gb": paid_storage_gb,
             "active_runner_count": runner_count,
             "preset_title": preset.title,
+            "effective_targets": effective_targets,
+            "skipped_notes": skipped_notes,
         }
 
     def launch_runner_for_account(
@@ -152,7 +230,7 @@ class RunnerManager:
         rate_limit_overrides: dict[str, Any] | None = None,
         telegram_api_base: str = "https://api.telegram.org",
     ) -> dict[str, Any]:
-        """Validate free-tier quota, auto-prepare public network & IPv4 rules, and launch jump host."""
+        """Validate trial/quota, auto-prepare public network & IPv4 rules, and launch jump host."""
         quota = self.check_account_free_quota(owner_id, account_name, preset_key)
         if not quota["ok"]:
             raise RuntimeError("无法启动跳板机:\n- " + "\n- ".join(quota["errors"]))
@@ -164,6 +242,7 @@ class RunnerManager:
         ad = quota["ads"][0]
         runner_shape = quota["runner_shape"]
         runner_image_id = client.resolve_latest_ubuntu_image(acc["tenancy"], runner_shape)
+        effective_targets = quota["effective_targets"]
 
         _, user_data_b64 = generate_runner_cloud_init(
             project_root=self.project_root,
@@ -176,6 +255,7 @@ class RunnerManager:
             telegram_bot_token=telegram_bot_token,
             telegram_chat_id=str(telegram_chat_id),
             preset_key=preset_key,
+            custom_targets=effective_targets,
             login_mode=login_mode,
             rate_limit_overrides=rate_limit_overrides,
             telegram_api_base=telegram_api_base,
@@ -213,6 +293,7 @@ class RunnerManager:
             "region": quota["region"],
             "availability_domain": created["availability_domain"],
             "preset_key": preset_key,
+            "targets": [t.display_name for t in effective_targets],
             "login_mode": login_mode,
             "cloud_init_b64_bytes": len(user_data_b64),
             "network_actions": net_result["actions_taken"],

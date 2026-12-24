@@ -588,10 +588,16 @@ def run_bot(config_path: str) -> int:
                 )
                 return
 
+            trial_info = quota.get("trial") or {}
+            trial_summary = _esc(trial_info.get("summary") or "未知")
+
             if not quota["ok"]:
                 errs = "\n".join(f"• {_esc(e)}" for e in quota["errors"])
                 await query.message.reply_text(
-                    f"🛑 <b>预检未通过，已阻止开跳板机</b>\n{errs}", parse_mode="HTML"
+                    f"🛑 <b>预检未通过，已阻止开跳板机</b>\n"
+                    f"赠金/试用状态: {trial_summary}\n"
+                    f"{errs}",
+                    parse_mode="HTML",
                 )
                 return
 
@@ -601,6 +607,24 @@ def run_bot(config_path: str) -> int:
             else:
                 missing_text = "、".join(net_info.get("missing") or ["网络配置"])
                 net_line = f"🛠️ 确认后将自动补齐：{_esc(missing_text)}"
+
+            eff_targets = quota.get("effective_targets") or []
+            tgt_text = " + ".join(
+                f"{t.display_name}({t.shape}, {t.boot_volume_size_in_gbs}G)"
+                for t in eff_targets
+            )
+            skipped_notes = quota.get("skipped_notes") or []
+            skip_line = (
+                "\n已自动跳过: " + "；".join(_esc(s) for s in skipped_notes)
+                if skipped_notes
+                else ""
+            )
+            paid_line = ""
+            if quota.get("existing_paid_count", 0) > 0:
+                paid_line = (
+                    f"\n已有付费/赠金机: {quota['existing_paid_count']} 台 / "
+                    f"{quota.get('existing_paid_storage_gb', 0)} GB（不计入免费额度）"
+                )
 
             warns = (
                 "\n\n⚠️ " + "\n⚠️ ".join(_esc(w) for w in quota["warnings"])
@@ -619,9 +643,12 @@ def run_bot(config_path: str) -> int:
             await query.message.reply_text(
                 "🚀 <b>第 4/4 步：确认启动抢机</b>\n"
                 f"账号: <code>{_esc(acc_name)}</code> ({_esc(quota['region'])})\n"
+                f"赠金/试用状态: {trial_summary}\n"
                 f"预设: <code>{_esc(quota['preset_title'])}</code>\n"
+                f"实际将抢: <code>{_esc(tgt_text)}</code>{skip_line}\n"
                 f"登录方式: <code>{_esc(login_mode)}</code>\n"
-                f"当前已有免费机: {quota['existing_free_count']} 台 / ~{quota['existing_free_storage_gb']} GB\n"
+                f"已有免费机: {quota['existing_free_count']} 台 / {quota['existing_free_storage_gb']} GB"
+                f"{paid_line}\n"
                 f"临时跳板机规格: <code>{_esc(quota['runner_shape'])}</code> (50 GB 启动卷)\n"
                 f"网络预检: {net_line}"
                 f"{warns}",

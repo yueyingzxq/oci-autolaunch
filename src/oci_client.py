@@ -128,6 +128,11 @@ class OciClientWrapper:
         self._ensure_initialized()
         return self._network, self._oci.core.models
 
+    def get_raw_config_and_oci(self) -> tuple[dict[str, Any], Any]:
+        self._ensure_initialized()
+        assert self._config is not None
+        return self._config, self._oci
+
     def get_tenancy_id(self) -> str:
         self._ensure_initialized()
         assert self._config is not None
@@ -347,6 +352,29 @@ class OciClientWrapper:
                     "id": bv.id,
                     "display_name": getattr(bv, "display_name", ""),
                     "size_in_gbs": int(getattr(bv, "size_in_gbs", 0) or 0),
+                    "lifecycle_state": state,
+                }
+            )
+        return items
+
+    def list_boot_volume_attachments(
+        self, compartment_id: str, availability_domain: str
+    ) -> list[dict[str, Any]]:
+        """List attached boot volume mappings (instance_id -> boot_volume_id)."""
+        self._ensure_initialized()
+        resp = self._compute.list_boot_volume_attachments(
+            availability_domain=availability_domain,
+            compartment_id=compartment_id,
+        )
+        items: list[dict[str, Any]] = []
+        for att in resp.data:
+            state = str(getattr(att, "lifecycle_state", "")).upper()
+            if state != "ATTACHED":
+                continue
+            items.append(
+                {
+                    "instance_id": getattr(att, "instance_id", ""),
+                    "boot_volume_id": getattr(att, "boot_volume_id", ""),
                     "lifecycle_state": state,
                 }
             )

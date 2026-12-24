@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -36,6 +37,7 @@ from src.config import (  # noqa: E402
     validate_config,
 )
 from src.launcher import EXIT_SUCCESS, LauncherService  # noqa: E402
+from src.oci_billing import check_trial_credit_eligibility  # noqa: E402
 from src.oci_network import (  # noqa: E402
     ensure_public_network_ready,
     inspect_public_network,
@@ -498,7 +500,251 @@ class TestMultiTargetLauncher(unittest.TestCase):
             self.assertNotIn("Pw2", json.dumps(completed))
 
 
+class TestOciBilling(unittest.TestCase):
+    def _mock_client(self, oci_mod):
+        cfg = {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"}
+        c = MagicMock()
+        c.get_raw_config_and_oci.return_value = (cfg, oci_mod)
+        return c
+
+    def test_credit_api_positive_balance(self) -> None:
+        now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+        svc_rec = SimpleNamespace(
+            available_amount="280.50",
+            currency=SimpleNamespace(iso_code="USD"),
+            time_end=now + timedelta(days=20),
+        )
+        sub_client = MagicMock()
+        sub_client.list_subscribed_services.return_value = SimpleNamespace(data=[svc_rec])
+        oci_mod = SimpleNamespace(
+            onesubscription=SimpleNamespace(SubscribedServiceClient=lambda cfg: sub_client),
+            identity=SimpleNamespace(IdentityClient=lambda cfg: MagicMock()),
+        )
+        res = check_trial_credit_eligibility(self._mock_client(oci_mod), now_utc=now)
+        self.assertTrue(res["eligible"])
+        self.assertEqual(res["source"], "credit_api")
+        self.assertAlmostEqual(res["credit_remaining"], 280.5)
+
+    def test_credit_api_zero_or_expired_blocks(self) -> None:
+        now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+        svc_rec = SimpleNamespace(
+            available_amount="0",
+            currency=SimpleNamespace(iso_code="USD"),
+            time_end=now + timedelta(days=10),
+        )
+        sub_client = MagicMock()
+        sub_client.list_subscribed_services.return_value = SimpleNamespace(data=[svc_rec])
+        oci_mod = SimpleNamespace(
+            onesubscription=SimpleNamespace(SubscribedServiceClient=lambda cfg: sub_client),
+            identity=SimpleNamespace(IdentityClient=lambda cfg: MagicMock()),
+        )
+        res = check_trial_credit_eligibility(self._mock_client(oci_mod), now_utc=now)
+        self.assertFalse(res["eligible"])
+        self.assertEqual(res["source"], "credit_api")
+
+    def test_fallback_account_age_within_30_days(self) -> None:
+        now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+        sub_client = MagicMock()
+        sub_client.list_subscribed_services.side_effect = RuntimeError("404 not found")
+        id_client = MagicMock()
+        id_client.get_compartment.return_value = SimpleNamespace(
+            data=SimpleNamespace(time_created=now - timedelta(days=5))
+        )
+        id_client.get_user.return_value = SimpleNamespace(
+            data=SimpleNamespace(time_created=now - timedelta(days=5))
+        )
+        oci_mod = SimpleNamespace(
+            onesubscription=SimpleNamespace(SubscribedServiceClient=lambda cfg: sub_client),
+            identity=SimpleNamespace(IdentityClient=lambda cfg: id_client),
+        )
+        res = check_trial_credit_eligibility(self._mock_client(oci_mod), now_utc=now)
+        self.assertTrue(res["eligible"])
+        self.assertEqual(res["source"], "account_age")
+        self.assertAlmostEqual(res["trial_days_remaining"], 25.0, places=1)
+
+    def test_fallback_account_age_over_30_days_blocks(self) -> None:
+        now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+        sub_client = MagicMock()
+        sub_client.list_subscribed_services.side_effect = RuntimeError("403 forbidden")
+        id_client = MagicMock()
+        id_client.get_compartment.return_value = SimpleNamespace(
+            data=SimpleNamespace(time_created=now - timedelta(days=35))
+        )
+        id_client.get_user.return_value = SimpleNamespace(
+            data=SimpleNamespace(time_created=now - timedelta(days=35))
+        )
+        oci_mod = SimpleNamespace(
+            onesubscription=SimpleNamespace(SubscribedServiceClient=lambda cfg: sub_client),
+            identity=SimpleNamespace(IdentityClient=lambda cfg: id_client),
+        )
+        res = check_trial_credit_eligibility(self._mock_client(oci_mod), now_utc=now)
+        self.assertFalse(res["eligible"])
+        self.assertIn("30 天试用期", res["error"])
+
+
 class TestRunnerManager(unittest.TestCase):
+    def _make_oci_mod_with_age(self, age_days: float):
+        now = datetime.now(timezone.utc)
+        sub_client = MagicMock()
+        sub_client.list_subscribed_services.side_effect = RuntimeError("unavailable")
+        id_client = MagicMock()
+        id_client.get_compartment.return_value = SimpleNamespace(
+            data=SimpleNamespace(time_created=now - timedelta(days=age_days))
+        )
+        id_client.get_user.return_value = SimpleNamespace(
+            data=SimpleNamespace(time_created=now - timedelta(days=age_days))
+        )
+        return SimpleNamespace(
+            onesubscription=SimpleNamespace(SubscribedServiceClient=lambda cfg: sub_client),
+            identity=SimpleNamespace(IdentityClient=lambda cfg: id_client),
+        )
+
+    def test_paid_vm_47gb_does_not_block_free_200gb_plan(self) -> None:
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg_text = (
+            "[DEFAULT]\nuser=ocid1.user..u\n"
+            f"fingerprint={fp}\ntenancy=ocid1.tenancy..t\nregion=ap-tokyo-1\n"
+        )
+        fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = (
+            {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"},
+            self._make_oci_mod_with_age(1),
+        )
+        fake_client.discover_resources.return_value = {
+            "region": "ap-tokyo-1",
+            "availability_domains": ["Uglf:AP-TOKYO-1-AD-1"],
+            "subnets": [],
+        }
+        fake_client.list_active_instances.return_value = [
+            {
+                "id": "ocid1.instance..paid",
+                "display_name": "instance-manual-amd",
+                "shape": "VM.Standard.E4.Flex",
+                "ocpus": 1,
+                "memory_in_gbs": 1,
+            }
+        ]
+        fake_client.list_boot_volumes.return_value = [
+            {"id": "ocid1.bv..paid", "size_in_gbs": 47}
+        ]
+        fake_client.list_boot_volume_attachments.return_value = [
+            {"instance_id": "ocid1.instance..paid", "boot_volume_id": "ocid1.bv..paid"}
+        ]
+        fake_client.list_available_runner_shapes.return_value = ["VM.Standard.E4.Flex"]
+        net = MagicMock()
+        net.list_subnets.return_value = SimpleNamespace(data=[])
+        fake_client.get_network_context.return_value = (net, _make_fake_models())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg_text, pem)
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=lambda _: fake_client)
+
+            quota = mgr.check_account_free_quota(1001, "tokyo1", "arm_amd_default")
+            self.assertTrue(quota["ok"], f"Unexpected errors: {quota['errors']}")
+            self.assertEqual(quota["existing_free_storage_gb"], 0)
+            self.assertEqual(quota["existing_paid_storage_gb"], 47)
+            self.assertEqual(len(quota["effective_targets"]), 2)
+
+    def test_existing_amd_free_auto_skips_amd_and_snipes_arm_only(self) -> None:
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg_text = (
+            "[DEFAULT]\nuser=ocid1.user..u\n"
+            f"fingerprint={fp}\ntenancy=ocid1.tenancy..t\nregion=ap-tokyo-1\n"
+        )
+        fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = (
+            {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"},
+            self._make_oci_mod_with_age(2),
+        )
+        fake_client.discover_resources.return_value = {
+            "region": "ap-tokyo-1",
+            "availability_domains": ["AD-1"],
+            "subnets": [],
+        }
+        fake_client.list_active_instances.return_value = [
+            {"id": "ocid1.inst..amd", "display_name": "my-amd", "shape": AMD_FREE_SHAPE, "ocpus": 1, "memory_in_gbs": 1},
+            {"id": "ocid1.inst..paid", "display_name": "jump", "shape": "VM.Standard.E4.Flex", "ocpus": 1, "memory_in_gbs": 1},
+        ]
+        fake_client.list_boot_volumes.return_value = [
+            {"id": "bv-amd", "size_in_gbs": 50},
+            {"id": "bv-paid", "size_in_gbs": 47},
+        ]
+        fake_client.list_boot_volume_attachments.return_value = [
+            {"instance_id": "ocid1.inst..amd", "boot_volume_id": "bv-amd"},
+            {"instance_id": "ocid1.inst..paid", "boot_volume_id": "bv-paid"},
+        ]
+        fake_client.list_available_runner_shapes.return_value = ["VM.Standard.E4.Flex"]
+        net = MagicMock()
+        net.list_subnets.return_value = SimpleNamespace(data=[])
+        fake_client.get_network_context.return_value = (net, _make_fake_models())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg_text, pem)
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=lambda _: fake_client)
+
+            quota = mgr.check_account_free_quota(1001, "tokyo1", "arm_amd_default")
+            self.assertTrue(quota["ok"], f"Unexpected errors: {quota['errors']}")
+            self.assertEqual([t.shape for t in quota["effective_targets"]], [ARM_SHAPE])
+            self.assertEqual(quota["existing_free_storage_gb"], 50)
+            self.assertEqual(quota["existing_paid_storage_gb"], 47)
+
+    def test_full_free_capacity_or_expired_30d_blocks(self) -> None:
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg_text = (
+            "[DEFAULT]\nuser=ocid1.user..u\n"
+            f"fingerprint={fp}\ntenancy=ocid1.tenancy..t\nregion=ap-tokyo-1\n"
+        )
+        fake_client = MagicMock()
+        fake_client.discover_resources.return_value = {
+            "region": "ap-tokyo-1",
+            "availability_domains": ["AD-1"],
+            "subnets": [],
+        }
+        fake_client.list_available_runner_shapes.return_value = ["VM.Standard.E4.Flex"]
+        net = MagicMock()
+        net.list_subnets.return_value = SimpleNamespace(data=[])
+        fake_client.get_network_context.return_value = (net, _make_fake_models())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg_text, pem)
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=lambda _: fake_client)
+
+            # Case A: Already full free capacity
+            fake_client.get_raw_config_and_oci.return_value = (
+                {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"},
+                self._make_oci_mod_with_age(3),
+            )
+            fake_client.list_active_instances.return_value = [
+                {"id": "i1", "display_name": "arm", "shape": ARM_SHAPE, "ocpus": 4, "memory_in_gbs": 24},
+                {"id": "i2", "display_name": "amd", "shape": AMD_FREE_SHAPE, "ocpus": 1, "memory_in_gbs": 1},
+            ]
+            fake_client.list_boot_volumes.return_value = [
+                {"id": "b1", "size_in_gbs": 150},
+                {"id": "b2", "size_in_gbs": 50},
+            ]
+            fake_client.list_boot_volume_attachments.return_value = [
+                {"instance_id": "i1", "boot_volume_id": "b1"},
+                {"instance_id": "i2", "boot_volume_id": "b2"},
+            ]
+            q_full = mgr.check_account_free_quota(1001, "tokyo1", "arm_amd_default")
+            self.assertFalse(q_full["ok"])
+            self.assertTrue(any("已满配" in e for e in q_full["errors"]))
+
+            # Case B: Empty account older than 30 days
+            fake_client.get_raw_config_and_oci.return_value = (
+                {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"},
+                self._make_oci_mod_with_age(45),
+            )
+            fake_client.list_active_instances.return_value = []
+            fake_client.list_boot_volumes.return_value = []
+            fake_client.list_boot_volume_attachments.return_value = []
+            q_old = mgr.check_account_free_quota(1001, "tokyo1", "arm_amd_default")
+            self.assertFalse(q_old["ok"])
+            self.assertTrue(any("30 天试用期" in e for e in q_old["errors"]))
+
     def test_launch_prepares_network_and_terminates_isolated_runner(self) -> None:
         pem, fp = _generate_test_rsa_pem_and_fp()
         cfg_text = (
@@ -541,6 +787,10 @@ class TestRunnerManager(unittest.TestCase):
         )
 
         fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = (
+            {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"},
+            self._make_oci_mod_with_age(1),
+        )
         fake_client.get_network_context.return_value = (net, _make_fake_models())
         fake_client.discover_resources.return_value = {
             "region": "ap-tokyo-1",
@@ -549,6 +799,7 @@ class TestRunnerManager(unittest.TestCase):
         }
         fake_client.list_active_instances.return_value = []
         fake_client.list_boot_volumes.return_value = []
+        fake_client.list_boot_volume_attachments.return_value = []
         fake_client.list_available_runner_shapes.return_value = ["VM.Standard.E4.Flex"]
         fake_client.resolve_latest_ubuntu_image.return_value = "ocid1.image..amd"
         fake_client.launch_instance.return_value = {
