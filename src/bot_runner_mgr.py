@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .bot_store import AccountStore
-from .cloud_init import generate_runner_cloud_init
+from .cloud_init import DEFAULT_CODE_ARCHIVE_URL, generate_runner_cloud_init
 from .config import InstanceConfig
 from .oci_client import OciClientWrapper
 from .oci_network import ensure_public_network_ready, inspect_public_network
@@ -26,11 +26,13 @@ class RunnerManager:
         project_root: Path,
         client_factory: Callable[[str], Any] | None = None,
         runner_boot_volume_gb: int = 50,
+        code_archive_url: str = DEFAULT_CODE_ARCHIVE_URL,
     ) -> None:
         self.store = store
         self.project_root = Path(project_root).resolve()
         self._client_factory = client_factory or (lambda cfg_path: OciClientWrapper(cfg_path))
         self.runner_boot_volume_gb = max(50, int(runner_boot_volume_gb))
+        self.code_archive_url = (code_archive_url or DEFAULT_CODE_ARCHIVE_URL).strip()
 
     def _get_client(self, owner_id: int | str, account_name: str) -> tuple[dict[str, Any], Any]:
         acc = self.store.get_account(owner_id, account_name)
@@ -177,6 +179,7 @@ class RunnerManager:
             login_mode=login_mode,
             rate_limit_overrides=rate_limit_overrides,
             telegram_api_base=telegram_api_base,
+            code_archive_url=self.code_archive_url,
         )
 
         ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())

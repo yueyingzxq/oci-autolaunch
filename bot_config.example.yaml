@@ -22,3 +22,5 @@ runner_defaults:
   max_interval_seconds: 115
   heartbeat_interval_hours: 24
   runner_boot_volume_gb: 50
+  # Cloud-Init 拉取的抢机代码压缩包地址（保持 user_data 仅 ~3-4KB，远低于 OCI 32000 字节上限）
+  code_archive_url: "https://github.com/yueyingzxq/oci-autolaunch/archive/refs/heads/main.tar.gz"

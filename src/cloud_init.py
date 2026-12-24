@@ -1,11 +1,9 @@
-"""Self-contained single-gzip Cloud-Init generator under OCI's 32KB user_data limit."""
+"""Lightweight Cloud-Init generator that fetches launcher code from GitHub tarball."""
 
 from __future__ import annotations
 
-import ast
 import base64
 import gzip
-import re
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -13,45 +11,13 @@ import yaml
 
 from .presets import TargetSpec, get_preset
 
-OCI_MAX_USER_DATA_BASE64_BYTES = 32768
-_HEREDOC_DELIM = "__OCI_END_7f3a__"
-
-_BUNDLE_FILES = (
-    "oci_launcher.py",
-    "requirements.txt",
-    "src/__init__.py",
-    "src/config.py",
-    "src/oci_errors.py",
-    "src/oci_client.py",
-    "src/telegram_notifier.py",
-    "src/launcher.py",
-    "src/presets.py",
-    "deploy/oci-launcher.service",
+# OCI enforces a 32,000-byte total metadata limit (not 32,768).
+# Keep a generous safety margin for other metadata fields.
+OCI_MAX_USER_DATA_BASE64_BYTES = 28000
+DEFAULT_CODE_ARCHIVE_URL = (
+    "https://github.com/yueyingzxq/oci-autolaunch/archive/refs/heads/main.tar.gz"
 )
-
-
-def compact_python_source(source: str) -> str:
-    """Safely strip docstrings/comments and shrink 4-space indentation via AST."""
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if isinstance(
-            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-        ):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                node.body = node.body[1:] or [ast.Pass()]
-    unparsed = ast.unparse(tree)
-    compacted = "\n".join(
-        re.sub(r"^( +)", lambda m: " " * (len(m.group(1)) // 4), ln)
-        for ln in unparsed.splitlines()
-    )
-    # Sanity check that compacted Python still parses cleanly
-    ast.parse(compacted)
-    return compacted
+_HEREDOC_DELIM = "__OCI_END_7f3a__"
 
 
 def _emit_heredoc(target_path: str, content: str) -> str:
@@ -61,22 +27,6 @@ def _emit_heredoc(target_path: str, content: str) -> str:
     if not body.endswith("\n"):
         body += "\n"
     return f"cat << '{_HEREDOC_DELIM}' > {target_path}\n{body}{_HEREDOC_DELIM}\n"
-
-
-def build_bundle_heredocs(project_root: Path) -> str:
-    """Build shell heredoc commands writing compacted runtime files into $APP_DIR."""
-    root = Path(project_root).resolve()
-    parts = ['mkdir -p "$APP_DIR/src" "$APP_DIR/deploy"\n']
-    for rel in _BUNDLE_FILES:
-        src = root / rel
-        if not src.is_file():
-            raise FileNotFoundError(f"打包 cloud-init 缺少必需文件: {src}")
-        text = src.read_text(encoding="utf-8").replace("\r\n", "\n")
-        if rel.endswith(".py"):
-            text = compact_python_source(text)
-        parts.append(_emit_heredoc(f'"$APP_DIR/{rel}"', text))
-    parts.append('chmod +x "$APP_DIR/oci_launcher.py"\n')
-    return "".join(parts)
 
 
 def _normalize_oci_config_for_runner(oci_config_text: str) -> str:
@@ -96,7 +46,6 @@ def _normalize_oci_config_for_runner(oci_config_text: str) -> str:
 
 
 def generate_runner_cloud_init(
-    project_root: Path,
     account_label: str,
     oci_config_text: str,
     oci_api_key_pem: str,
@@ -105,23 +54,30 @@ def generate_runner_cloud_init(
     availability_domains: Sequence[str],
     telegram_bot_token: str,
     telegram_chat_id: str,
+    project_root: Path | None = None,
     preset_key: str = "arm_amd_default",
     custom_targets: Sequence[TargetSpec] | None = None,
     login_mode: str = "ssh_key",
     rate_limit_overrides: dict[str, Any] | None = None,
     telegram_api_base: str = "https://api.telegram.org",
+    code_archive_url: str = DEFAULT_CODE_ARCHIVE_URL,
 ) -> tuple[str, str]:
-    """Generate a self-contained cloud-init script and single-pass gzip+base64 user_data.
+    """Generate a compact cloud-init script and single-pass gzip+base64 user_data.
 
-    Cloud-init natively decompresses gzip-compressed user_data (0x1f 0x8b magic bytes),
-    avoiding double-base64 inflation. Raises ValueError if base64 exceeds 32KB.
+    Downloads the launcher code tarball from `code_archive_url` instead of embedding
+    source files, keeping user_data around ~3-4 KB (well under OCI's 32,000-byte limit).
     """
+    del project_root  # kept optional for backward compatibility
     if login_mode not in ("ssh_key", "password", "both"):
         raise ValueError(f"不支持的 login_mode: {login_mode}")
 
     targets = list(custom_targets) if custom_targets else list(get_preset(preset_key).targets)
     if not targets:
         raise ValueError("targets 不能为空")
+
+    archive_url = (code_archive_url or DEFAULT_CODE_ARCHIVE_URL).strip()
+    if not archive_url.startswith(("https://", "http://")):
+        raise ValueError(f"无效的 code_archive_url: {archive_url}")
 
     rl: dict[str, Any] = {
         "min_interval_seconds": 75,
@@ -183,7 +139,6 @@ def generate_runner_cloud_init(
 
     config_yaml = yaml.safe_dump(config_dict, allow_unicode=True, sort_keys=False)
     norm_oci_cfg = _normalize_oci_config_for_runner(oci_config_text)
-    bundle_cmds = build_bundle_heredocs(project_root)
 
     api_base_clean = telegram_api_base.rstrip("/")
     safe_label = account_label.replace('"', "'")
@@ -202,15 +157,15 @@ def generate_runner_cloud_init(
         f'TG_API="{api_base_clean}"\n'
         f'ACC_LABEL="{safe_label}"\n'
         "notify_err() {\n"
-        " local rc=$?\n"
-        ' local tail_log\n'
-        ' tail_log="$(tail -n 25 "$LOG_FILE" 2>/dev/null || echo no-log)"\n'
-        ' python3 - "$TG_API" "$TG_TOKEN" "$TG_CHAT" "$ACC_LABEL" "$rc" "$tail_log" << \'PY\' || true\n'
-        "import html,json,sys,urllib.request\n"
-        "api,tok,cid,acc,rc,log=sys.argv[1:7]\n"
-        't=f"🚨 <b>Cloud-Init 初始化失败</b>\\n账号: <code>{html.escape(acc)}</code>\\n退出码: <code>{rc}</code>\\n<pre>{html.escape(log[-1500:])}</pre>"\n'
-        'r=urllib.request.Request(f"{api}/bot{tok}/sendMessage",data=json.dumps({"chat_id":cid,"text":t,"parse_mode":"HTML"}).encode(),headers={"Content-Type":"application/json"},method="POST")\n'
-        "urllib.request.urlopen(r,timeout=15).read()\n"
+        "  local rc=$?\n"
+        "  local tail_log\n"
+        '  tail_log="$(tail -n 25 "$LOG_FILE" 2>/dev/null || echo no-log)"\n'
+        '  python3 - "$TG_API" "$TG_TOKEN" "$TG_CHAT" "$ACC_LABEL" "$rc" "$tail_log" << \'PY\' || true\n'
+        "import html, json, sys, urllib.request\n"
+        "api, tok, cid, acc, rc, log = sys.argv[1:7]\n"
+        'text = f"🚨 <b>Cloud-Init 初始化失败</b>\\n账号: <code>{html.escape(acc)}</code>\\n退出码: <code>{rc}</code>\\n<pre>{html.escape(log[-1500:])}</pre>"\n'
+        'req = urllib.request.Request(f"{api}/bot{tok}/sendMessage", data=json.dumps({"chat_id": cid, "text": text, "parse_mode": "HTML"}).encode(), headers={"Content-Type": "application/json"}, method="POST")\n'
+        "urllib.request.urlopen(req, timeout=15).read()\n"
         "PY\n"
         "}\n"
         "trap notify_err ERR\n"
@@ -220,18 +175,20 @@ def generate_runner_cloud_init(
         f"{oci_cfg_doc}"
         f"{oci_pem_doc}"
         "chmod 600 /home/ubuntu/.oci/config /home/ubuntu/.oci/oci_api_key.pem\n"
-        f"{bundle_cmds}"
+        'echo "Downloading launcher code..."\n'
+        f'curl -fsSL --retry 3 --retry-delay 3 "{archive_url}" | tar --strip-components=1 -xzf - -C "$APP_DIR"\n'
+        'chmod +x "$APP_DIR/oci_launcher.py"\n'
         f"{app_cfg_doc}"
         'chmod 600 "$APP_DIR/config.yaml"\n'
         "if [ ! -f /home/ubuntu/.ssh/oci_target_ed25519 ]; then\n"
-        f' ssh-keygen -t ed25519 -N "" -f /home/ubuntu/.ssh/oci_target_ed25519 -C "oci-target-{safe_label}"\n'
+        f'  ssh-keygen -t ed25519 -N "" -f /home/ubuntu/.ssh/oci_target_ed25519 -C "oci-target-{safe_label}"\n'
         "fi\n"
         "chmod 600 /home/ubuntu/.ssh/oci_target_ed25519\n"
         "chmod 644 /home/ubuntu/.ssh/oci_target_ed25519.pub\n"
         'chown -R ubuntu:ubuntu /home/ubuntu/.oci /home/ubuntu/.ssh "$APP_DIR"\n'
-        'if ! python3 -c "import venv,ensurepip" >/dev/null 2>&1; then\n'
-        " export DEBIAN_FRONTEND=noninteractive\n"
-        " apt-get update -qq && apt-get install -y -qq python3-venv\n"
+        'if ! python3 -c "import venv, ensurepip" >/dev/null 2>&1; then\n'
+        "  export DEBIAN_FRONTEND=noninteractive\n"
+        "  apt-get update -qq && apt-get install -y -qq python3-venv\n"
         "fi\n"
         'sudo -u ubuntu python3 -m venv "$APP_DIR/.venv"\n'
         'sudo -u ubuntu "$APP_DIR/.venv/bin/pip" install --quiet --upgrade pip\n'
@@ -248,7 +205,7 @@ def generate_runner_cloud_init(
     user_data_b64 = base64.b64encode(gz_bytes).decode("ascii")
     if len(user_data_b64) > OCI_MAX_USER_DATA_BASE64_BYTES:
         raise ValueError(
-            f"生成的 Cloud-Init user_data 超过 OCI 32KB 限制: "
+            f"生成的 Cloud-Init user_data 超过安全上限: "
             f"{len(user_data_b64)} bytes > {OCI_MAX_USER_DATA_BASE64_BYTES} bytes"
         )
     return script, user_data_b64

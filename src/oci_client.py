@@ -415,7 +415,9 @@ class OciClientWrapper:
                 memory_in_gbs=float(inst.memory_in_gbs),
             )
 
-        metadata: dict[str, str] = {"ssh_authorized_keys": ssh_public_key}
+        metadata: dict[str, str] = {}
+        if ssh_public_key and ssh_public_key.strip():
+            metadata["ssh_authorized_keys"] = ssh_public_key.strip()
         generated_password: str | None = None
 
         if user_data_b64:

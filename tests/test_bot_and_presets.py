@@ -291,8 +291,11 @@ class TestCloudInitPackager(unittest.TestCase):
             login_mode="both",
         )
         self.assertLessEqual(len(b64), OCI_MAX_USER_DATA_BASE64_BYTES)
+        self.assertLess(len(b64), 8000)
         decoded = gzip.decompress(base64.b64decode(b64)).decode("utf-8")
         self.assertEqual(decoded, script)
+        self.assertIn("curl -fsSL", script)
+        self.assertIn("oci-autolaunch/archive/refs/heads/main.tar.gz", script)
         self.assertIn("trap notify_err ERR", script)
         self.assertIn("oci-launcher.service", script)
         self.assertIn("config.yaml", script)

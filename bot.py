@@ -15,6 +15,7 @@ import yaml
 
 from src.bot_runner_mgr import RunnerManager
 from src.bot_store import AccountStore, validate_account_name
+from src.cloud_init import DEFAULT_CODE_ARCHIVE_URL
 from src.presets import PRESETS
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,9 @@ def run_bot(config_path: str) -> int:
         store=store,
         project_root=PROJECT_ROOT,
         runner_boot_volume_gb=int(runner_defaults.get("runner_boot_volume_gb", 50)),
+        code_archive_url=str(
+            runner_defaults.get("code_archive_url") or DEFAULT_CODE_ARCHIVE_URL
+        ),
     )
 
     async def check_auth(update: Update, require_private: bool = True) -> bool:
@@ -674,7 +678,7 @@ def run_bot(config_path: str) -> int:
                 f"账号: <code>{_esc(acc_name)}</code>\n"
                 f"跳板机: <code>{_esc(rec['display_name'])}</code>\n"
                 f"规格: <code>{_esc(rec['shape'])}</code>\n"
-                f"Cloud-Init 大小: {rec['cloud_init_b64_bytes']} / 32768 bytes"
+                f"Cloud-Init 大小: {rec['cloud_init_b64_bytes']} / 32000 bytes"
                 f"{net_summary}\n\n"
                 "约 2~3 分钟后你会在当前私聊收到抢机启动通知；若初始化失败会自动告警。",
                 parse_mode="HTML",
