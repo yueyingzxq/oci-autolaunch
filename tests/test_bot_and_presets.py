@@ -1020,22 +1020,23 @@ class TestOciAuditFallback(unittest.TestCase):
 
         page1 = SimpleNamespace(
             data=[
-                # Runner creation itself -> MUST be excluded
-                self._ev("com.oraclecloud.computeapi.launchinstance.end", start + timedelta(minutes=1), "oci-runner-acc-1", "200", "OK"),
-                # Attempt 1: begin + end -> MUST count once
-                self._ev("com.oraclecloud.computeapi.launchinstance.begin", start + timedelta(minutes=5), "oci-arm-free"),
-                self._ev("com.oraclecloud.computeapi.launchinstance.end", start + timedelta(minutes=5, seconds=2), "oci-arm-free", "500", "Out of host capacity."),
+                # Runner creation itself (status=200 right at start_time, even with empty resource_name) -> MUST be excluded
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(seconds=5), "", "200", "OK"),
+                # Attempt 1: begin (500, empty resource_name) + no .end -> MUST count once
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(minutes=5), "", "500", "Out of host capacity."),
                 # Attempt 2: 429
-                self._ev("com.oraclecloud.computeapi.launchinstance.end", start + timedelta(minutes=20), "oci-arm-free", "429", "TooManyRequests"),
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(minutes=20), "oci-arm-free", "429", "TooManyRequests"),
+                # Async .end event -> MUST be ignored so nothing is double-counted
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.end", start + timedelta(minutes=22), "oci-runner-acc-1", "200", "OK"),
             ],
             headers={"opc-next-page": "page2"},
         )
         page2 = SimpleNamespace(
             data=[
-                # Attempt 3: 500
-                self._ev("com.oraclecloud.computeapi.launchinstance.end", now - timedelta(minutes=4), "oci-arm-free", "500", "Out of host capacity."),
+                # Attempt 3: 500 with empty resource_name
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(minutes=4), "", "500", "Out of host capacity."),
                 # Unrelated event -> ignored
-                SimpleNamespace(event_type="com.oraclecloud.computeapi.listinstances.end", event_time=now, data=SimpleNamespace()),
+                SimpleNamespace(event_type="com.oraclecloud.virtualNetwork.GetSubnet", event_time=now, data=SimpleNamespace()),
             ],
             headers={},
         )
@@ -1046,7 +1047,12 @@ class TestOciAuditFallback(unittest.TestCase):
         fake_client.get_raw_config_and_oci.return_value = ({"tenancy": "t1"}, oci_mod)
 
         res = query_audit_launch_stats(
-            fake_client, "t1", start_time=start, now_utc=now, exclude_display_names={"oci-runner-acc-1"}
+            fake_client,
+            "t1",
+            start_time=start,
+            now_utc=now,
+            exclude_display_names={"oci-runner-acc-1"},
+            default_target="arm_amd_default",
         )
         self.assertTrue(res["has_telemetry"])
         self.assertEqual(res["telemetry_source"], "audit")
@@ -1064,12 +1070,12 @@ class TestOciAuditFallback(unittest.TestCase):
         pem, fp = _generate_test_rsa_pem_and_fp()
         cfg = f"[DEFAULT]\nuser=u1\nfingerprint={fp}\ntenancy=t1\nregion=ap-tokyo-1\n"
 
-        # Case 1: Legacy runner without tags -> calls Audit API
+        # Case 1: Legacy runner without tags -> calls Audit API (real .begin event format)
         audit_client = MagicMock()
         audit_client.list_events.return_value = SimpleNamespace(
             data=[
-                self._ev("com.oraclecloud.computeapi.launchinstance.end", now - timedelta(minutes=5), "oci-arm-free", "500", "Out of host capacity."),
-                self._ev("com.oraclecloud.computeapi.launchinstance.end", now - timedelta(minutes=3), "oci-arm-free", "500", "Out of host capacity."),
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(minutes=5), "", "500", "Out of host capacity."),
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(minutes=3), "", "500", "Out of host capacity."),
             ],
             headers={},
         )
@@ -1090,7 +1096,15 @@ class TestOciAuditFallback(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = AccountStore(tmp)
             store.save_account(1001, "tokyo1", cfg, pem)
-            store.add_runner(1001, "tokyo1", {"instance_id": "ocid1.inst..legacy", "display_name": "oci-runner-legacy"})
+            store.add_runner(
+                1001,
+                "tokyo1",
+                {
+                    "instance_id": "ocid1.inst..legacy",
+                    "display_name": "oci-runner-legacy",
+                    "preset_key": "arm_amd_default",
+                },
+            )
             mgr = RunnerManager(store, PROJECT_ROOT, client_factory=lambda _: fake_client)
 
             st = mgr.get_account_snipe_status(1001, "tokyo1", now_utc=now)
@@ -1098,6 +1112,7 @@ class TestOciAuditFallback(unittest.TestCase):
             self.assertTrue(r["has_telemetry"])
             self.assertEqual(r["telemetry_source"], "audit")
             self.assertEqual(r["total_attempts"], 2)
+            self.assertEqual(r["current_target"], "arm_amd_default")
             self.assertEqual(audit_client.list_events.call_count, 1)
 
             # Case 2: Tagged runner -> skips Audit API

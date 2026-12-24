@@ -20,10 +20,15 @@ def _to_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _is_completed_launch_event(ev: Any) -> bool:
-    """Return True strictly for completed LaunchInstance audit events (avoids double-counting .begin)."""
+def _is_launch_attempt_event(ev: Any) -> bool:
+    """Return True strictly for LaunchInstance.begin audit events.
+
+    In OCI Audit, every LaunchInstance API call emits `.begin` with the HTTP status
+    (500/429/200). Synchronously failed calls (e.g. Out of host capacity) never emit
+    `.end`, so counting `.begin` records every attempt strictly once without double-counting.
+    """
     event_type = str(getattr(ev, "event_type", "") or "").lower()
-    if event_type.endswith(".launchinstance.end"):
+    if event_type.endswith(".launchinstance.begin"):
         return True
     if event_type.endswith(".begin") or event_type.endswith(".end"):
         return False
@@ -31,10 +36,7 @@ def _is_completed_launch_event(ev: Any) -> bool:
     data = getattr(ev, "data", None)
     if not data:
         return False
-    if str(getattr(data, "event_name", "") or "") != "LaunchInstance":
-        return False
-    resp = getattr(data, "response", None)
-    return bool(resp and getattr(resp, "status", None) not in (None, ""))
+    return str(getattr(data, "event_name", "") or "") == "LaunchInstance"
 
 
 def _extract_resource_name(data: Any) -> str:
@@ -57,6 +59,7 @@ def query_audit_launch_stats(
     start_time: datetime,
     now_utc: datetime | None = None,
     exclude_display_names: set[str] | None = None,
+    default_target: str = "",
     max_pages: int = DEFAULT_MAX_PAGES,
 ) -> dict[str, Any]:
     """Query OCI Audit events to recover historical LaunchInstance attempts and 429 counts."""
@@ -101,7 +104,7 @@ def query_audit_launch_stats(
             pages_fetched += 1
 
             for ev in getattr(resp, "data", None) or []:
-                if not _is_completed_launch_event(ev):
+                if not _is_launch_attempt_event(ev):
                     continue
                 data = getattr(ev, "data", None)
                 if not data:
@@ -110,10 +113,20 @@ def query_audit_launch_stats(
                 if res_name in excluded or res_name.startswith("oci-runner-"):
                     continue
 
-                total_attempts += 1
                 ev_resp = getattr(data, "response", None)
                 status_str = str(getattr(ev_resp, "status", "") or "")
                 msg_str = str(getattr(ev_resp, "message", "") or "")
+                ev_time = _to_utc(getattr(ev, "event_time", None))
+
+                # Exclude the jump host's own creation call even if resource_name is blank
+                if (
+                    status_str in ("200", "201")
+                    and ev_time is not None
+                    and abs((ev_time - start).total_seconds()) <= 60
+                ):
+                    continue
+
+                total_attempts += 1
                 if status_str == "429":
                     rate_limit_hits += 1
                 elif status_str == "500":
@@ -121,7 +134,6 @@ def query_audit_launch_stats(
                 elif status_str in ("200", "201"):
                     success_count += 1
 
-                ev_time = _to_utc(getattr(ev, "event_time", None))
                 if ev_time and (last_event_time is None or ev_time >= last_event_time):
                     last_event_time = ev_time
                     last_status_code = status_str
@@ -172,7 +184,7 @@ def query_audit_launch_stats(
         "has_telemetry": True,
         "telemetry_source": "audit",
         "snipe_status": snipe_status,
-        "current_target": last_target,
+        "current_target": last_target or default_target,
         "total_attempts": total_attempts,
         "target_attempts": total_attempts,
         "rate_limit_hits": rate_limit_hits,

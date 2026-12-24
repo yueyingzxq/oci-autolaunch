@@ -428,12 +428,17 @@ class RunnerManager:
                     and start_dt is not None
                     and hasattr(client, "get_raw_config_and_oci")
                 ):
+                    default_tgt = (
+                        ", ".join(r.get("targets") or [])
+                        or str(r.get("preset_key") or "")
+                    )
                     audit_stats = query_audit_launch_stats(
                         client,
                         tenancy,
                         start_time=start_dt,
                         now_utc=now,
                         exclude_display_names={str(display_name)},
+                        default_target=default_tgt,
                     )
                     telemetry.update(audit_stats)
                 elif start_dt is not None:
