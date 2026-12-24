@@ -1,0 +1,13 @@
+oci-configure/
+config.yaml
+bot_config.yaml
+bot_data/
+*.pem
+*.key
+state/
+logs/
+.venv/
+.venv-bot/
+.pytest_cache/
+__pycache__/
+*.pyc

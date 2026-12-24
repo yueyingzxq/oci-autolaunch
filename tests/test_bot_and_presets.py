@@ -1,0 +1,593 @@
+"""Unit tests for presets, quota guard, OCI network auto-config, cloud-init, multi-target launcher, and multi-user Bot."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.bot_runner_mgr import RunnerManager  # noqa: E402
+from src.bot_store import (  # noqa: E402
+    AccountStore,
+    parse_oci_config_text,
+    verify_pem_matches_fingerprint,
+)
+from src.cloud_init import (  # noqa: E402
+    OCI_MAX_USER_DATA_BASE64_BYTES,
+    generate_runner_cloud_init,
+)
+from src.config import (  # noqa: E402
+    AppConfig,
+    InstanceConfig,
+    RateLimitConfig,
+    RuntimeConfig,
+    TelegramConfig,
+    validate_config,
+)
+from src.launcher import EXIT_SUCCESS, LauncherService  # noqa: E402
+from src.oci_network import (  # noqa: E402
+    ensure_public_network_ready,
+    inspect_public_network,
+)
+from src.presets import (  # noqa: E402
+    AMD_FREE_SHAPE,
+    ARM_SHAPE,
+    PRESETS,
+    TargetSpec,
+    validate_free_tier_targets,
+)
+from src.telegram_notifier import TelegramNotifier  # noqa: E402
+
+
+def _generate_test_rsa_pem_and_fp() -> tuple[bytes, str]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    der = priv.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    fp = ":".join(f"{b:02x}" for b in hashlib.md5(der).digest())
+    return pem, fp
+
+
+def _make_fake_models():
+    class _Obj:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    return SimpleNamespace(
+        CreateVcnDetails=_Obj,
+        CreateSubnetDetails=_Obj,
+        CreateInternetGatewayDetails=_Obj,
+        RouteRule=_Obj,
+        UpdateRouteTableDetails=_Obj,
+        IngressSecurityRule=_Obj,
+        EgressSecurityRule=_Obj,
+        UpdateSecurityListDetails=_Obj,
+    )
+
+
+class TestPresetsAndQuotaGuard(unittest.TestCase):
+    def test_all_presets_are_valid(self) -> None:
+        for key, plan in PRESETS.items():
+            errors = validate_free_tier_targets(plan.targets)
+            self.assertEqual(errors, [], f"Preset {key} failed validation: {errors}")
+
+    def test_rejects_too_many_instances(self) -> None:
+        targets = [
+            TargetSpec("a1", AMD_FREE_SHAPE, 1, 1, 50),
+            TargetSpec("a2", AMD_FREE_SHAPE, 1, 1, 50),
+            TargetSpec("a3", ARM_SHAPE, 1, 6, 50),
+        ]
+        errors = validate_free_tier_targets(targets)
+        self.assertTrue(any("总数超限" in e for e in errors))
+
+    def test_rejects_storage_over_200gb(self) -> None:
+        targets = [
+            TargetSpec("arm1", ARM_SHAPE, 4, 24, 150),
+            TargetSpec("amd1", AMD_FREE_SHAPE, 1, 1, 100),
+        ]
+        errors = validate_free_tier_targets(targets)
+        self.assertTrue(any("总存储超限" in e for e in errors))
+
+    def test_rejects_arm_over_4c24g(self) -> None:
+        targets = [
+            TargetSpec("arm1", ARM_SHAPE, 3, 18, 100),
+            TargetSpec("arm2", ARM_SHAPE, 2, 12, 100),
+        ]
+        errors = validate_free_tier_targets(targets)
+        self.assertTrue(any("OCPU" in e for e in errors))
+        self.assertTrue(any("内存" in e for e in errors))
+
+    def test_rejects_non_free_shape(self) -> None:
+        targets = [TargetSpec("paid1", "VM.Standard.E4.Flex", 1, 1, 50)]
+        errors = validate_free_tier_targets(targets)
+        self.assertTrue(any("非 Always Free" in e for e in errors))
+
+    def test_rejects_existing_plus_planned_exceeding_2(self) -> None:
+        existing = [{"shape": ARM_SHAPE, "ocpus": 2, "memory_in_gbs": 12}]
+        errors = validate_free_tier_targets(
+            PRESETS["arm_amd_default"].targets,
+            existing_free_instances=existing,
+            existing_free_storage_gb=50,
+        )
+        self.assertTrue(any("总数超限" in e for e in errors))
+
+
+class TestOciNetwork(unittest.TestCase):
+    def _wrap(self, net: MagicMock) -> MagicMock:
+        client = MagicMock()
+        client.get_network_context.return_value = (net, _make_fake_models())
+        return client
+
+    def test_brand_new_account_creates_full_network(self) -> None:
+        net = MagicMock()
+        net.list_subnets.return_value = SimpleNamespace(data=[])
+        net.list_vcns.return_value = SimpleNamespace(data=[])
+        net.create_vcn.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                id="ocid1.vcn..1",
+                display_name="oci-free-vcn",
+                cidr_block="10.0.0.0/16",
+                default_route_table_id="ocid1.rt..1",
+                default_security_list_id="ocid1.sl..1",
+            )
+        )
+        net.create_subnet.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                id="ocid1.subnet..1",
+                display_name="oci-free-public-subnet",
+                vcn_id="ocid1.vcn..1",
+                cidr_block="10.0.0.0/24",
+                route_table_id="ocid1.rt..1",
+                security_list_ids=["ocid1.sl..1"],
+                prohibit_public_ip_on_vnic=False,
+            )
+        )
+        net.list_internet_gateways.return_value = SimpleNamespace(data=[])
+        net.create_internet_gateway.return_value = SimpleNamespace(
+            data=SimpleNamespace(id="ocid1.igw..1", is_enabled=True)
+        )
+        net.get_route_table.return_value = SimpleNamespace(data=SimpleNamespace(route_rules=[]))
+        net.get_security_list.return_value = SimpleNamespace(
+            data=SimpleNamespace(ingress_security_rules=[], egress_security_rules=[])
+        )
+        client = self._wrap(net)
+
+        status = inspect_public_network(client, "ocid1.tenancy..t")
+        self.assertFalse(status["ready"])
+        self.assertFalse(status["has_public_subnet"])
+
+        res = ensure_public_network_ready(client, "ocid1.tenancy..t")
+        self.assertEqual(res["subnet"]["id"], "ocid1.subnet..1")
+        net.create_vcn.assert_called_once()
+        net.create_subnet.assert_called_once()
+        net.create_internet_gateway.assert_called_once()
+        net.update_route_table.assert_called_once()
+        net.update_security_list.assert_called_once()
+        rt_rules = net.update_route_table.call_args.args[1].route_rules
+        self.assertEqual(rt_rules[0].destination, "0.0.0.0/0")
+        self.assertEqual(rt_rules[0].network_entity_id, "ocid1.igw..1")
+        sl_details = net.update_security_list.call_args.args[1]
+        self.assertEqual(sl_details.ingress_security_rules[0].protocol, "all")
+        self.assertEqual(sl_details.ingress_security_rules[0].source, "0.0.0.0/0")
+        self.assertEqual(sl_details.egress_security_rules[0].protocol, "all")
+        self.assertEqual(sl_details.egress_security_rules[0].destination, "0.0.0.0/0")
+
+    def test_existing_subnet_preserves_rules_and_adds_missing_only(self) -> None:
+        net = MagicMock()
+        subnet = SimpleNamespace(
+            id="ocid1.subnet..pub",
+            display_name="pub-sub",
+            vcn_id="ocid1.vcn..1",
+            cidr_block="10.0.0.0/24",
+            route_table_id="ocid1.rt..1",
+            security_list_ids=["ocid1.sl..1"],
+            prohibit_public_ip_on_vnic=False,
+            lifecycle_state="AVAILABLE",
+        )
+        net.list_subnets.return_value = SimpleNamespace(data=[subnet])
+        net.list_internet_gateways.return_value = SimpleNamespace(
+            data=[SimpleNamespace(id="ocid1.igw..1", lifecycle_state="AVAILABLE", is_enabled=True)]
+        )
+        old_route = SimpleNamespace(destination="10.1.0.0/16", network_entity_id="ocid1.drg..1")
+        net.get_route_table.return_value = SimpleNamespace(data=SimpleNamespace(route_rules=[old_route]))
+        old_ssh = SimpleNamespace(protocol="6", source="0.0.0.0/0")
+        all_egress = SimpleNamespace(protocol="all", destination="0.0.0.0/0")
+        net.get_security_list.return_value = SimpleNamespace(
+            data=SimpleNamespace(ingress_security_rules=[old_ssh], egress_security_rules=[all_egress])
+        )
+        client = self._wrap(net)
+
+        res = ensure_public_network_ready(client, "ocid1.tenancy..t")
+        net.create_vcn.assert_not_called()
+        net.create_subnet.assert_not_called()
+        net.create_internet_gateway.assert_not_called()
+        rt_rules = net.update_route_table.call_args.args[1].route_rules
+        self.assertEqual(len(rt_rules), 2)
+        sl_details = net.update_security_list.call_args.args[1]
+        self.assertEqual(len(sl_details.ingress_security_rules), 2)
+        self.assertEqual(len(sl_details.egress_security_rules), 1)
+        self.assertIn("添加默认路由 0.0.0.0/0 -> IGW", res["actions_taken"])
+        self.assertIn("放行 IPv4 全部入站流量 (0.0.0.0/0)", res["actions_taken"])
+
+    def test_fully_ready_network_is_idempotent_noop(self) -> None:
+        net = MagicMock()
+        subnet = SimpleNamespace(
+            id="ocid1.subnet..pub",
+            display_name="pub-sub",
+            vcn_id="ocid1.vcn..1",
+            cidr_block="10.0.0.0/24",
+            route_table_id="ocid1.rt..1",
+            security_list_ids=["ocid1.sl..1"],
+            prohibit_public_ip_on_vnic=False,
+            lifecycle_state="AVAILABLE",
+        )
+        net.list_subnets.return_value = SimpleNamespace(data=[subnet])
+        net.list_internet_gateways.return_value = SimpleNamespace(
+            data=[SimpleNamespace(id="ocid1.igw..1", lifecycle_state="AVAILABLE", is_enabled=True)]
+        )
+        net.get_route_table.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                route_rules=[SimpleNamespace(destination="0.0.0.0/0", network_entity_id="ocid1.igw..1")]
+            )
+        )
+        net.get_security_list.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                ingress_security_rules=[SimpleNamespace(protocol="all", source="0.0.0.0/0")],
+                egress_security_rules=[SimpleNamespace(protocol="all", destination="0.0.0.0/0")],
+            )
+        )
+        client = self._wrap(net)
+
+        status = inspect_public_network(client, "ocid1.tenancy..t")
+        self.assertTrue(status["ready"])
+        res = ensure_public_network_ready(client, "ocid1.tenancy..t")
+        self.assertEqual(res["actions_taken"], [])
+        net.update_route_table.assert_not_called()
+        net.update_security_list.assert_not_called()
+
+
+class TestCloudInitPackager(unittest.TestCase):
+    def test_cloud_init_under_32kb_and_contains_expected_sections(self) -> None:
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        oci_cfg = (
+            "[DEFAULT]\n"
+            "user=ocid1.user.oc1..u\n"
+            f"fingerprint={fp}\n"
+            "tenancy=ocid1.tenancy.oc1..t\n"
+            "region=ap-tokyo-1\n"
+            "key_file=<TODO>\n"
+        )
+        script, b64 = generate_runner_cloud_init(
+            project_root=PROJECT_ROOT,
+            account_label="tokyo1",
+            oci_config_text=oci_cfg,
+            oci_api_key_pem=pem.decode("utf-8"),
+            compartment_id="ocid1.tenancy.oc1..t",
+            subnet_id="ocid1.subnet.oc1..s",
+            availability_domains=["Uglf:AP-TOKYO-1-AD-1"],
+            telegram_bot_token="123:TOKEN",
+            telegram_chat_id="-100123",
+            preset_key="arm_amd_default",
+            login_mode="both",
+        )
+        self.assertLessEqual(len(b64), OCI_MAX_USER_DATA_BASE64_BYTES)
+        decoded = gzip.decompress(base64.b64decode(b64)).decode("utf-8")
+        self.assertEqual(decoded, script)
+        self.assertIn("trap notify_err ERR", script)
+        self.assertIn("oci-launcher.service", script)
+        self.assertIn("config.yaml", script)
+        self.assertIn("/home/ubuntu/.oci/oci_api_key.pem", script)
+
+
+class TestAccountStoreMultiUser(unittest.TestCase):
+    def test_rejects_invalid_owner_and_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            cfg = "[DEFAULT]\nuser=a\nfingerprint=b\ntenancy=c\nregion=r"
+            with self.assertRaises(ValueError):
+                store.save_account("../1001", "acc1", cfg, b"x")
+            with self.assertRaises(ValueError):
+                store.save_account(1001, "../evil", cfg, b"x")
+
+    def test_user_isolation_and_dynamic_authorization(self) -> None:
+        pem1, fp1 = _generate_test_rsa_pem_and_fp()
+        pem2, fp2 = _generate_test_rsa_pem_and_fp()
+        self.assertTrue(verify_pem_matches_fingerprint(pem1, fp1))
+        self.assertFalse(verify_pem_matches_fingerprint(pem1, "00:11:22:33"))
+
+        cfg1 = (
+            "[DEFAULT]\nuser=ocid1.user..1\n"
+            f"fingerprint={fp1}\ntenancy=ocid1.tenancy..1\nregion=ap-tokyo-1\nkey_file=<TODO> # c\n"
+        )
+        cfg2 = (
+            "[DEFAULT]\nuser=ocid1.user..2\n"
+            f"fingerprint={fp2}\ntenancy=ocid1.tenancy..2\nregion=us-ashburn-1\n"
+        )
+        self.assertEqual(parse_oci_config_text(cfg1)["region"], "ap-tokyo-1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            # Both users can independently save an account named "tokyo1"
+            store.save_account(1001, "tokyo1", cfg1, pem1)
+            store.save_account(2002, "tokyo1", cfg2, pem2)
+
+            self.assertEqual(store.get_account(1001, "tokyo1")["region"], "ap-tokyo-1")
+            self.assertEqual(store.get_account(2002, "tokyo1")["region"], "us-ashburn-1")
+
+            store.add_runner(1001, "tokyo1", {"instance_id": "ocid1.instance..u1", "display_name": "r1"})
+            store.add_runner(2002, "tokyo1", {"instance_id": "ocid1.instance..u2", "display_name": "r2"})
+            self.assertEqual([r["instance_id"] for r in store.list_runners(1001)], ["ocid1.instance..u1"])
+            self.assertEqual([r["instance_id"] for r in store.list_runners(2002)], ["ocid1.instance..u2"])
+
+            # Deleting user 1001's account does NOT affect user 2002
+            self.assertTrue(store.delete_account(1001, "tokyo1"))
+            self.assertEqual(store.list_accounts(1001), [])
+            self.assertEqual(len(store.list_accounts(2002)), 1)
+
+            # Dynamic authorization
+            self.assertTrue(store.is_user_authorized(999, admin_ids={999}, static_allowed_ids=set()))
+            self.assertFalse(store.is_user_authorized(2002, admin_ids={999}, static_allowed_ids=set()))
+            store.grant_user(2002, granted_by=999, label="friend")
+            self.assertTrue(store.is_user_authorized(2002, admin_ids={999}, static_allowed_ids=set()))
+            self.assertEqual(store.list_granted_users()["2002"]["label"], "friend")
+            self.assertTrue(store.revoke_user(2002))
+            self.assertFalse(store.is_user_authorized(2002, admin_ids={999}, static_allowed_ids=set()))
+
+
+class TestTelegramDelivery(unittest.TestCase):
+    def test_send_document_multipart_and_password_spoiler(self) -> None:
+        notifier = TelegramNotifier(enabled=True, bot_token="tok", chat_id="-99")
+        captured: list[dict] = []
+
+        class DummyResp:
+            def read(self) -> bytes:
+                return json.dumps({"ok": True}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=15):
+            captured.append({"url": req.full_url, "data": req.data, "headers": dict(req.header_items())})
+            return DummyResp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "id_ed25519"
+            key_file.write_text("SECRET_KEY_CONTENT", encoding="utf-8")
+            with patch("src.telegram_notifier.urllib.request.urlopen", side_effect=fake_urlopen):
+                ok_doc = notifier.send_document(str(key_file), filename="vm.key", caption="key")
+                ok_msg = notifier.notify_success(
+                    {
+                        "id": "ocid1.instance..1",
+                        "display_name": "oci-arm-free",
+                        "shape": ARM_SHAPE,
+                        "availability_domain": "AD-1",
+                        "lifecycle_state": "RUNNING",
+                        "public_ip": "1.2.3.4",
+                        "private_ip": "10.0.0.2",
+                    },
+                    attempts=2,
+                    elapsed_seconds=120,
+                    account_label="tokyo1",
+                    login_info={"user": "ubuntu", "password": "Str0ng<Pw>!"},
+                    target_index=1,
+                    total_targets=2,
+                )
+
+        self.assertTrue(ok_doc)
+        self.assertTrue(ok_msg)
+        self.assertTrue(captured[0]["url"].endswith("/sendDocument"))
+        self.assertIn(b"SECRET_KEY_CONTENT", captured[0]["data"])
+        msg_body = json.loads(captured[1]["data"].decode("utf-8"))
+        self.assertIn("<tg-spoiler>", msg_body["text"])
+        self.assertIn("Str0ng&lt;Pw&gt;!", msg_body["text"])
+        self.assertIn("(1/2)", msg_body["text"])
+
+
+class TestMultiTargetLauncher(unittest.TestCase):
+    def _build_multi_cfg(self, tmp: str, priv_key_path: str) -> AppConfig:
+        base_kwargs = {
+            "compartment_id": "ocid1.tenancy.oc1..t",
+            "availability_domains": ["AD-1"],
+            "subnet_id": "ocid1.subnet.oc1..s",
+            "auto_select_image": True,
+            "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+            "ssh_private_key_file": priv_key_path,
+            "login_mode": "both",
+        }
+        return AppConfig(
+            account_label="tokyo1",
+            enforce_free_tier_limits=True,
+            targets=[
+                InstanceConfig(
+                    display_name="oci-arm-free",
+                    shape=ARM_SHAPE,
+                    ocpus=4,
+                    memory_in_gbs=24,
+                    boot_volume_size_in_gbs=150,
+                    **base_kwargs,
+                ),
+                InstanceConfig(
+                    display_name="oci-amd-free",
+                    shape=AMD_FREE_SHAPE,
+                    ocpus=1,
+                    memory_in_gbs=1,
+                    boot_volume_size_in_gbs=50,
+                    **base_kwargs,
+                ),
+            ],
+            rate_limit=RateLimitConfig(heartbeat_interval_hours=0),
+            telegram=TelegramConfig(enabled=True, bot_token="tok", chat_id="-99"),
+            runtime=RuntimeConfig(
+                state_dir=str(Path(tmp) / "state"),
+                log_file=str(Path(tmp) / "logs" / "launcher.log"),
+            ),
+        )
+
+    def test_sequential_two_targets_and_resume_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_key = Path(tmp) / "id_ed25519"
+            priv_key.write_text("PRIV_DATA", encoding="utf-8")
+            cfg = self._build_multi_cfg(tmp, str(priv_key))
+            self.assertEqual(validate_config(cfg), [])
+
+            oci_client = MagicMock()
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.launch_instance.side_effect = [
+                {
+                    "id": "ocid1.instance..arm",
+                    "display_name": "oci-arm-free",
+                    "availability_domain": "AD-1",
+                    "shape": ARM_SHAPE,
+                    "lifecycle_state": "PROVISIONING",
+                    "login_user": "ubuntu",
+                    "login_password": "Pw1",
+                },
+                {
+                    "id": "ocid1.instance..amd",
+                    "display_name": "oci-amd-free",
+                    "availability_domain": "AD-1",
+                    "shape": AMD_FREE_SHAPE,
+                    "lifecycle_state": "PROVISIONING",
+                    "login_user": "ubuntu",
+                    "login_password": "Pw2",
+                },
+            ]
+            oci_client.wait_and_get_instance_ips.side_effect = [
+                {"lifecycle_state": "RUNNING", "public_ip": "1.1.1.1", "private_ip": "10.0.0.1"},
+                {"lifecycle_state": "RUNNING", "public_ip": "2.2.2.2", "private_ip": "10.0.0.2"},
+            ]
+            notifier = MagicMock()
+            svc = LauncherService(cfg=cfg, oci_client=oci_client, notifier=notifier, sleep_fn=lambda _: None)
+            rc = svc.run()
+
+            self.assertEqual(rc, EXIT_SUCCESS)
+            self.assertEqual(oci_client.launch_instance.call_count, 2)
+            self.assertEqual(notifier.notify_success.call_count, 2)
+            self.assertEqual(notifier.send_document.call_count, 2)
+            notifier.notify_all_completed.assert_called_once()
+            completed = json.loads((Path(tmp) / "state" / "completed.json").read_text("utf-8"))
+            self.assertTrue(completed["all_completed"])
+            self.assertNotIn("Pw1", json.dumps(completed))
+            self.assertNotIn("Pw2", json.dumps(completed))
+
+
+class TestRunnerManager(unittest.TestCase):
+    def test_launch_prepares_network_and_terminates_isolated_runner(self) -> None:
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg_text = (
+            "[DEFAULT]\n"
+            "user=ocid1.user.oc1..u\n"
+            f"fingerprint={fp}\n"
+            "tenancy=ocid1.tenancy.oc1..t\n"
+            "region=ap-tokyo-1\n"
+        )
+        net = MagicMock()
+        net.list_subnets.return_value = SimpleNamespace(data=[])
+        net.list_vcns.return_value = SimpleNamespace(data=[])
+        net.create_vcn.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                id="ocid1.vcn..1",
+                display_name="oci-free-vcn",
+                cidr_block="10.0.0.0/16",
+                default_route_table_id="ocid1.rt..1",
+                default_security_list_id="ocid1.sl..1",
+            )
+        )
+        net.create_subnet.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                id="ocid1.subnet..auto",
+                display_name="oci-free-public-subnet",
+                vcn_id="ocid1.vcn..1",
+                cidr_block="10.0.0.0/24",
+                route_table_id="ocid1.rt..1",
+                security_list_ids=["ocid1.sl..1"],
+                prohibit_public_ip_on_vnic=False,
+            )
+        )
+        net.list_internet_gateways.return_value = SimpleNamespace(data=[])
+        net.create_internet_gateway.return_value = SimpleNamespace(
+            data=SimpleNamespace(id="ocid1.igw..1", is_enabled=True)
+        )
+        net.get_route_table.return_value = SimpleNamespace(data=SimpleNamespace(route_rules=[]))
+        net.get_security_list.return_value = SimpleNamespace(
+            data=SimpleNamespace(ingress_security_rules=[], egress_security_rules=[])
+        )
+
+        fake_client = MagicMock()
+        fake_client.get_network_context.return_value = (net, _make_fake_models())
+        fake_client.discover_resources.return_value = {
+            "region": "ap-tokyo-1",
+            "availability_domains": ["Uglf:AP-TOKYO-1-AD-1"],
+            "subnets": [],
+        }
+        fake_client.list_active_instances.return_value = []
+        fake_client.list_boot_volumes.return_value = []
+        fake_client.list_available_runner_shapes.return_value = ["VM.Standard.E4.Flex"]
+        fake_client.resolve_latest_ubuntu_image.return_value = "ocid1.image..amd"
+        fake_client.launch_instance.return_value = {
+            "id": "ocid1.instance..runner1",
+            "display_name": "oci-runner-tokyo1-test",
+            "availability_domain": "Uglf:AP-TOKYO-1-AD-1",
+            "shape": "VM.Standard.E4.Flex",
+            "lifecycle_state": "PROVISIONING",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg_text, pem)
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=lambda _: fake_client)
+
+            # Read-only quota check succeeds even before subnet exists
+            quota = mgr.check_account_free_quota(1001, "tokyo1", "arm_amd_default")
+            self.assertTrue(quota["ok"])
+            self.assertFalse(quota["network"]["ready"])
+            net.create_vcn.assert_not_called()
+
+            # Launch auto-creates network, route, IPv4 all-traffic rules, and runner
+            rec = mgr.launch_runner_for_account(
+                owner_id=1001,
+                account_name="tokyo1",
+                preset_key="arm_amd_default",
+                login_mode="ssh_key",
+                telegram_bot_token="tok",
+                telegram_chat_id="1001",
+            )
+            self.assertEqual(rec["instance_id"], "ocid1.instance..runner1")
+            self.assertLessEqual(rec["cloud_init_b64_bytes"], OCI_MAX_USER_DATA_BASE64_BYTES)
+            self.assertTrue(len(rec["network_actions"]) >= 4)
+            net.create_vcn.assert_called_once()
+            net.update_security_list.assert_called_once()
+
+            mgr.terminate_runner(1001, "tokyo1", "ocid1.instance..runner1")
+            fake_client.terminate_instance.assert_called_once_with(
+                "ocid1.instance..runner1", preserve_boot_volume=False
+            )
+            self.assertEqual(store.list_runners(1001, "tokyo1")[0]["status"], "TERMINATED")
+
+
+if __name__ == "__main__":
+    unittest.main()

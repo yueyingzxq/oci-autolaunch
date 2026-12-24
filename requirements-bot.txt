@@ -1,0 +1,4 @@
+oci>=2.120.0
+PyYAML>=6.0
+cryptography>=42.0.0
+python-telegram-bot>=21.0

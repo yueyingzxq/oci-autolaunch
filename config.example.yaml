@@ -1,0 +1,74 @@
+# Oracle Cloud 自动抢机配置模板 / OCI Auto Launcher Configuration Template
+# 复制为 config.yaml 后填写实际参数:
+#   cp config.example.yaml config.yaml
+# 或者先执行 --discover 自动生成预填充配置:
+#   python3 oci_launcher.py --discover --write-config config.yaml
+
+oci:
+  # OCI CLI/SDK API 配置文件路径
+  config_file: "~/.oci/config"
+  # 配置文件中的 Profile 名称
+  profile: "DEFAULT"
+
+instance:
+  # 目标实例名称（用于开机与去重检测）
+  display_name: "oci-arm-free"
+  # Compartment OCID（通常为 Tenancy 根区间 OCID，可通过 --discover 获取）
+  compartment_id: ""
+  # 可用区列表；留空时自动拉取当前区域全部 AD 并轮询尝试
+  # 示例: ["xxxx:AP-TOKYO-1-AD-1"]
+  availability_domains: []
+  # 公网子网 OCID（可通过 --discover 获取）
+  subnet_id: ""
+  # 系统镜像 OCID（需与 shape 兼容，如 Ubuntu ARM64，可通过 --discover 获取）
+  image_id: ""
+  # 实例规格：免费 ARM 为 VM.Standard.A1.Flex；免费 AMD 为 VM.Standard.E2.1.Micro
+  shape: "VM.Standard.A1.Flex"
+  # 仅对 .Flex 规格生效；Always Free ARM 总额度为 4 OCPU / 24 GB 内存
+  ocpus: 4
+  memory_in_gbs: 24
+  # 启动卷大小（GB，最小 50）。
+  # 注意：Always Free 块存储（含启动卷）总额度为 200 GB，所有实例（含用来抢机的 AMD 机器）共享此额度！
+  boot_volume_size_in_gbs: 50
+  # 是否分配临时公网 IP
+  assign_public_ip: true
+  # 登录用 SSH 公钥文件路径
+  ssh_public_key_file: "~/.ssh/oci_vm_ed25519.pub"
+  # 可选：直接内联填写 SSH 公钥（优先于 ssh_public_key_file）
+  ssh_public_key: ""
+
+rate_limit:
+  # ===== 防风控核心参数 =====
+  # 每次尝试的随机等待区间（秒）。硬性下限为 30 秒；建议 75~115 秒低频拟人节奏
+  min_interval_seconds: 75
+  max_interval_seconds: 115
+  # 遇到 429 TooManyRequests 时的指数退避基础秒数与上限秒数
+  too_many_requests_base_backoff_seconds: 300
+  too_many_requests_max_backoff_seconds: 3600
+  # 连续出现多少次 429 后发送 Telegram 告警并采用最大退避时间
+  max_consecutive_429_before_pause: 5
+  # 网络抖动或 502/503/504 等临时错误的等待时间（秒）
+  transient_error_backoff_seconds: 180
+  # 连续出现多少次未知 500 错误后判定为异常并停止服务（避免无效高频请求）
+  max_consecutive_unknown_errors: 5
+  # 运行心跳通知间隔（小时）；设为 0 可关闭心跳
+  heartbeat_interval_hours: 24
+  # 开机成功后等待公网 IP 分配的超时时间（秒）
+  wait_for_public_ip_timeout_seconds: 180
+
+telegram:
+  enabled: true
+  # 通过 @BotFather 创建 Bot 获取的 Token
+  bot_token: ""
+  # 接收通知的个人或群组 Chat ID
+  chat_id: ""
+  # 可选：自定义 Telegram Bot API 代理地址
+  api_base: "https://api.telegram.org"
+
+runtime:
+  # 状态目录（存放 launcher.lock 和 completed.json）
+  state_dir: "./state"
+  # 滚动日志文件路径（单文件 5MB，保留 3 份）
+  log_file: "./logs/launcher.log"
+  # 启动前若发现同 Compartment 下已存在同名未销毁实例，则直接发送通知并退出
+  stop_if_instance_exists: true

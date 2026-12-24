@@ -1,0 +1,24 @@
+# Telegram 控制端机器人配置模板 / Scheme-B Multi-User Control Bot Config Template
+# 复制为 bot_config.yaml 后填写实际参数:
+#   cp bot_config.example.yaml bot_config.yaml && chmod 600 bot_config.yaml
+
+telegram:
+  # 控制端机器人 Token（来自 @BotFather）
+  bot_token: ""
+  # 管理员 Telegram User ID 列表（拥有 /grant、/revoke、/users 动态授权好友权限）
+  # 可在私聊中给机器人发 /myid 或找 @userinfobot 获取
+  admin_user_ids: []
+  # 可选：静态授权好友 Telegram User ID 列表（也可在运行时由管理员用 /grant <UserID> 添加）
+  allowed_user_ids: []
+  api_base: "https://api.telegram.org"
+
+storage:
+  # 多用户隔离存储目录: bot_data/users/<user_id>/accounts/<账号别名>/
+  data_dir: "./bot_data"
+
+runner_defaults:
+  # 注入给临时 AMD 跳板机的防风控参数
+  min_interval_seconds: 75
+  max_interval_seconds: 115
+  heartbeat_interval_hours: 24
+  runner_boot_volume_gb: 50

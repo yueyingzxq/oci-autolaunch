@@ -1,0 +1,669 @@
+"""Core auto-launcher loop with single-instance locking, sequential multi-target queue, and backoff."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import signal
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import AppConfig, InstanceConfig, resolve_ssh_public_key, validate_config
+from .oci_errors import ErrorAction, classify_error
+from .telegram_notifier import TelegramNotifier, format_duration
+
+logger = logging.getLogger(__name__)
+
+# Process exit codes coordinated with deploy/oci-launcher.service
+EXIT_SUCCESS = 0
+EXIT_TRANSIENT_FAILURE = 1
+EXIT_FATAL_STOP = 2
+
+
+class LockAcquisitionError(RuntimeError):
+    """Raised when another launcher process already holds the lock."""
+
+
+class ProcessLock:
+    """Cross-platform non-blocking exclusive file lock."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._fh: Any = None
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                if fh.tell() == 0:
+                    fh.write(" ")
+                    fh.flush()
+                    fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fh.close()
+            raise LockAcquisitionError(
+                f"已有另一个抢机进程正在运行（锁文件: {self.lock_path}）"
+            ) from exc
+
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        self._fh = fh
+
+    def release(self) -> None:
+        if self._fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+
+    def __enter__(self) -> "ProcessLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _load_completed_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+class LauncherService:
+    """Anti-risk-control OCI instance auto-launcher service (single or sequential multi-target)."""
+
+    def __init__(
+        self,
+        cfg: AppConfig,
+        oci_client: Any,
+        notifier: TelegramNotifier,
+        sleep_fn: Callable[[float], None] | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        rng_fn: Callable[[float, float], float] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.oci_client = oci_client
+        self.notifier = notifier
+        self._custom_sleep = sleep_fn
+        self._clock = clock_fn or time.monotonic
+        self._rng = rng_fn or random.uniform
+        self._stop_event = threading.Event()
+        self.state_dir = Path(cfg.runtime.state_dir)
+        self.lock_path = self.state_dir / "launcher.lock"
+        self.completed_path = self.state_dir / "completed.json"
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+
+        def _handler(signum: int, frame: Any) -> None:
+            logger.info("收到停止信号 (%s)，正在优雅退出...", signum)
+            self.request_stop()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _handler)
+            except (ValueError, OSError):
+                pass
+
+    def _sleep_interruptibly(self, seconds: float) -> None:
+        seconds = max(0.0, float(seconds))
+        if self._custom_sleep is not None:
+            self._custom_sleep(seconds)
+            return
+        self._stop_event.wait(timeout=seconds)
+
+    def _maybe_send_heartbeat(
+        self,
+        start_time: float,
+        last_heartbeat: float,
+        attempts: int,
+        rate_limit_hits: int,
+        last_status: str,
+        target_name: str = "",
+    ) -> float:
+        hours = self.cfg.rate_limit.heartbeat_interval_hours
+        if hours <= 0:
+            return last_heartbeat
+        now = self._clock()
+        if now - last_heartbeat >= hours * 3600:
+            self.notifier.notify_heartbeat(
+                attempts=attempts,
+                elapsed_seconds=now - start_time,
+                rate_limit_hits=rate_limit_hits,
+                last_status=last_status,
+                account_label=self.cfg.account_label,
+                target_name=target_name,
+            )
+            return now
+        return last_heartbeat
+
+    def _maybe_send_private_key(self, target: InstanceConfig, info: dict[str, Any]) -> None:
+        if target.login_mode not in ("ssh_key", "both"):
+            return
+        priv_path = (target.ssh_private_key_file or "").strip()
+        if not priv_path:
+            return
+        if not Path(priv_path).expanduser().is_file():
+            logger.warning("配置的 ssh_private_key_file 不存在，跳过发送: %s", priv_path)
+            return
+        filename = f"{target.display_name}_id_ed25519.key"
+        caption = (
+            f"🔑 实例 <code>{target.display_name}</code> 的 SSH 私钥"
+            + (f"（IP: <code>{info.get('public_ip')}</code>）" if info.get("public_ip") else "")
+            + "\n请妥善保存到本地并设置权限 <code>chmod 600</code>。"
+        )
+        ok = self.notifier.send_document(priv_path, filename=filename, caption=caption)
+        if not ok:
+            logger.warning("发送目标实例 %s 的 SSH 私钥到 Telegram 失败", target.display_name)
+
+    def _notify_success_compat(
+        self,
+        merged: dict[str, Any],
+        attempts: int,
+        elapsed_seconds: float,
+        target_index: int,
+        total_targets: int,
+    ) -> None:
+        # Preserve exact positional/keyword call signature for single-instance legacy tests
+        if total_targets == 1 and not self.cfg.account_label and not merged.get("login_password"):
+            self.notifier.notify_success(
+                merged, attempts=attempts, elapsed_seconds=elapsed_seconds
+            )
+            return
+        self.notifier.notify_success(
+            merged,
+            attempts=attempts,
+            elapsed_seconds=elapsed_seconds,
+            account_label=self.cfg.account_label,
+            login_info=(
+                {"user": merged.get("login_user", "ubuntu"), "password": merged.get("login_password")}
+                if merged.get("login_password")
+                else None
+            ),
+            target_index=target_index,
+            total_targets=total_targets,
+        )
+
+    def _notify_fatal_compat(self, reason: str, detail: str) -> None:
+        if self.cfg.account_label:
+            self.notifier.notify_fatal_error(reason, detail, account_label=self.cfg.account_label)
+        else:
+            self.notifier.notify_fatal_error(reason, detail)
+
+    def run(self) -> int:
+        self._install_signal_handlers()
+        lock = ProcessLock(self.lock_path)
+        try:
+            lock.acquire()
+        except LockAcquisitionError as exc:
+            logger.error("%s", exc)
+            return EXIT_FATAL_STOP
+
+        try:
+            return self._run_locked()
+        finally:
+            lock.release()
+
+    def _run_locked(self) -> int:
+        targets = self.cfg.effective_targets()
+        is_multi = len(targets) > 1
+        completed_state = _load_completed_state(self.completed_path)
+
+        # 1. Completed sentinel check (never re-launch after full completion)
+        if completed_state.get("all_completed") is True or (
+            not is_multi and completed_state.get("status") in {"created", "already_exists"}
+        ):
+            logger.info(
+                "检测到已完成记录 %s，抢机任务已完成，直接退出（如需重开请先删除该文件）。",
+                self.completed_path,
+            )
+            return EXIT_SUCCESS
+
+        # 2. Local config validation
+        errors = validate_config(self.cfg, require_instance_ids=True)
+        if errors:
+            detail = "\n".join(f"- {e}" for e in errors)
+            logger.error("配置校验失败:\n%s", detail)
+            self._notify_fatal_compat("配置校验失败", detail)
+            return EXIT_FATAL_STOP
+
+        ssh_keys: dict[str, str] = {}
+        try:
+            for tgt in targets:
+                ssh_keys[tgt.display_name] = resolve_ssh_public_key(tgt)
+        except Exception as exc:
+            logger.error("SSH 公钥读取失败: %s", exc)
+            self._notify_fatal_compat("SSH 公钥无效", str(exc))
+            return EXIT_FATAL_STOP
+
+        # 3. OCI preflight check
+        try:
+            ads, warnings = self.oci_client.preflight_check(self.cfg)
+        except Exception as exc:
+            logger.error("OCI 预检失败: %s", exc)
+            self._notify_fatal_compat("OCI 预检失败", str(exc))
+            return EXIT_FATAL_STOP
+
+        for warn in warnings:
+            logger.warning("预检警告: %s", warn)
+
+        if not ads:
+            msg = "未获取到任何可用区 (AD)"
+            logger.error(msg)
+            self._notify_fatal_compat("可用区为空", msg)
+            return EXIT_FATAL_STOP
+
+        # Prepare multi-target state tracking
+        completed_targets: dict[str, Any] = dict(completed_state.get("completed_targets") or {})
+        pending_targets = [t for t in targets if t.display_name not in completed_targets]
+
+        if is_multi and not pending_targets:
+            completed_state["all_completed"] = True
+            _atomic_write_json(self.completed_path, completed_state)
+            self.notifier.notify_all_completed(
+                list(completed_targets.values()), account_label=self.cfg.account_label
+            )
+            return EXIT_SUCCESS
+
+        # 4. Run sequential target queue
+        rl = self.cfg.rate_limit
+        start_time = self._clock()
+        last_heartbeat = start_time
+        started_notified = False
+
+        for idx, target in enumerate(targets, start=1):
+            if target.display_name in completed_targets:
+                logger.info(
+                    "目标 [%d/%d] %s 已在 completed.json 中完成，跳过。",
+                    idx,
+                    len(targets),
+                    target.display_name,
+                )
+                continue
+
+            if self._stop_event.is_set():
+                logger.info("收到停止信号，已安全退出。")
+                return EXIT_SUCCESS
+
+            # Existing active instance check
+            if self.cfg.runtime.stop_if_instance_exists:
+                try:
+                    existing = self.oci_client.find_existing_instance(
+                        target.compartment_id,
+                        target.display_name,
+                    )
+                except Exception as exc:
+                    logger.error("检查同名实例失败 (%s): %s", target.display_name, exc)
+                    self._notify_fatal_compat("检查已有实例失败", str(exc))
+                    return EXIT_FATAL_STOP
+
+                if existing is not None:
+                    logger.info(
+                        "发现同名未销毁实例 %s (%s)，跳过抢机。",
+                        existing.get("display_name"),
+                        existing.get("id"),
+                    )
+                    ip_info = self.oci_client.wait_and_get_instance_ips(
+                        instance_id=existing["id"],
+                        compartment_id=target.compartment_id,
+                        timeout_seconds=min(60, rl.wait_for_public_ip_timeout_seconds),
+                    )
+                    merged = {**existing, **ip_info}
+                    if not is_multi:
+                        _atomic_write_json(
+                            self.completed_path,
+                            {
+                                "status": "already_exists",
+                                "recorded_at": _utc_now_iso(),
+                                "instance": merged,
+                            },
+                        )
+                        if self.cfg.account_label:
+                            self.notifier.notify_already_exists(
+                                merged, account_label=self.cfg.account_label
+                            )
+                        else:
+                            self.notifier.notify_already_exists(merged)
+                        return EXIT_SUCCESS
+
+                    completed_targets[target.display_name] = {
+                        "status": "already_exists",
+                        "recorded_at": _utc_now_iso(),
+                        "instance": merged,
+                    }
+                    _atomic_write_json(
+                        self.completed_path,
+                        {
+                            "all_completed": len(completed_targets) >= len(targets),
+                            "completed_targets": completed_targets,
+                        },
+                    )
+                    self.notifier.notify_already_exists(
+                        merged, account_label=self.cfg.account_label
+                    )
+                    continue
+
+            if not started_notified:
+                logger.info(
+                    "抢机服务启动: targets=%d ads=%s interval=%d~%ds",
+                    len(pending_targets),
+                    ads,
+                    rl.min_interval_seconds,
+                    rl.max_interval_seconds,
+                )
+                if is_multi:
+                    self.notifier.notify_started(self.cfg, ads, targets=pending_targets)
+                else:
+                    self.notifier.notify_started(self.cfg, ads)
+                started_notified = True
+
+            # Use target-specific ADs if provided
+            target_ads = list(target.availability_domains) if target.availability_domains else ads
+            ssh_key = ssh_keys[target.display_name]
+            attempts = 0
+            consecutive_429 = 0
+            total_429 = 0
+            consecutive_unknown = 0
+            last_status = "启动中"
+
+            # Legacy single-target passes AppConfig to launch_instance; multi-target passes InstanceConfig
+            launch_arg: Any = target if is_multi else self.cfg
+
+            while not self._stop_event.is_set():
+                ad = target_ads[attempts % len(target_ads)]
+                attempts += 1
+                logger.info(
+                    "[%d/%d %s | 第 %d 次] 尝试创建实例 (%s)...",
+                    idx,
+                    len(targets),
+                    target.display_name,
+                    attempts,
+                    ad,
+                )
+
+                try:
+                    created = self.oci_client.launch_instance(launch_arg, ad, ssh_key)
+                except Exception as exc:
+                    classified = classify_error(exc)
+                    last_status = f"{classified.reason} ({classified.status}/{classified.code})"
+                    sleep_seconds = 0.0
+
+                    if classified.action == ErrorAction.RETRY_CAPACITY:
+                        consecutive_429 = 0
+                        consecutive_unknown = 0
+                        sleep_seconds = float(
+                            self._rng(rl.min_interval_seconds, rl.max_interval_seconds)
+                        )
+                        logger.info(
+                            "[%s | 第 %d 次] 容量不足 (Out of host capacity, %s)，%.1f 秒后重试",
+                            target.display_name,
+                            attempts,
+                            ad,
+                            sleep_seconds,
+                        )
+
+                    elif classified.action == ErrorAction.BACKOFF_RATE_LIMIT:
+                        consecutive_429 += 1
+                        total_429 += 1
+                        consecutive_unknown = 0
+                        raw_backoff = rl.too_many_requests_base_backoff_seconds * (
+                            2 ** (consecutive_429 - 1)
+                        )
+                        capped = min(raw_backoff, rl.too_many_requests_max_backoff_seconds)
+                        if consecutive_429 >= rl.max_consecutive_429_before_pause:
+                            sleep_seconds = float(rl.too_many_requests_max_backoff_seconds)
+                            logger.warning(
+                                "[%s | 第 %d 次] 连续触发 %d 次 429 限流，发送告警并暂停 %s",
+                                target.display_name,
+                                attempts,
+                                consecutive_429,
+                                format_duration(sleep_seconds),
+                            )
+                            if self.cfg.account_label:
+                                self.notifier.notify_rate_limited(
+                                    consecutive_429, sleep_seconds, account_label=self.cfg.account_label
+                                )
+                            else:
+                                self.notifier.notify_rate_limited(consecutive_429, sleep_seconds)
+                        else:
+                            jitter = float(self._rng(0, min(60.0, capped * 0.1)))
+                            sleep_seconds = min(
+                                float(capped) + jitter,
+                                float(rl.too_many_requests_max_backoff_seconds),
+                            )
+                            logger.warning(
+                                "[%s | 第 %d 次] 触发 429 限流（连续 %d 次），指数退避 %.1f 秒",
+                                target.display_name,
+                                attempts,
+                                consecutive_429,
+                                sleep_seconds,
+                            )
+
+                    elif classified.action == ErrorAction.RETRY_TRANSIENT:
+                        if classified.reason == "unknown_server_error":
+                            consecutive_unknown += 1
+                            logger.warning(
+                                "[%s | 第 %d 次] 未知错误 (%d/%d): status=%s code=%s msg=%s",
+                                target.display_name,
+                                attempts,
+                                consecutive_unknown,
+                                rl.max_consecutive_unknown_errors,
+                                classified.status,
+                                classified.code,
+                                classified.message,
+                            )
+                            if consecutive_unknown >= rl.max_consecutive_unknown_errors:
+                                detail = (
+                                    f"目标 {target.display_name} 连续出现 {consecutive_unknown} 次未知错误。\n"
+                                    f"最后错误: status={classified.status} code={classified.code} "
+                                    f"msg={classified.message}"
+                                )
+                                logger.error("达到连续未知错误阈值，停止服务: %s", detail)
+                                self._notify_fatal_compat("连续未知错误过多", detail)
+                                return EXIT_FATAL_STOP
+                        else:
+                            logger.warning(
+                                "[%s | 第 %d 次] 临时网络/网关错误: status=%s code=%s msg=%s",
+                                target.display_name,
+                                attempts,
+                                classified.status,
+                                classified.code,
+                                classified.message,
+                            )
+                        sleep_seconds = float(rl.transient_error_backoff_seconds)
+
+                    else:  # ErrorAction.STOP_FATAL
+                        detail = (
+                            f"目标={target.display_name}, status={classified.status}, "
+                            f"code={classified.code}, message={classified.message}"
+                        )
+                        logger.error("[%s | 第 %d 次] 致命错误，立即停止: %s", target.display_name, attempts, detail)
+                        self._notify_fatal_compat(classified.code or "致命错误", detail)
+                        return EXIT_FATAL_STOP
+
+                    last_heartbeat = self._maybe_send_heartbeat(
+                        start_time=start_time,
+                        last_heartbeat=last_heartbeat,
+                        attempts=attempts,
+                        rate_limit_hits=total_429,
+                        last_status=last_status,
+                        target_name=target.display_name,
+                    )
+                    self._sleep_interruptibly(sleep_seconds)
+                    continue
+
+                # Launch succeeded! Immediately persist sentinel before waiting for IP
+                elapsed = self._clock() - start_time
+                logger.info(
+                    "[%s | 第 %d 次] 实例创建请求成功! id=%s ad=%s，立即写入状态防止重复创建",
+                    target.display_name,
+                    attempts,
+                    created.get("id"),
+                    created.get("availability_domain"),
+                )
+                # Strip password before writing to disk if we only want it in TG, wait - keep metadata without plaintext password
+                safe_created = {k: v for k, v in created.items() if k != "login_password"}
+                if not is_multi:
+                    _atomic_write_json(
+                        self.completed_path,
+                        {
+                            "status": "created",
+                            "recorded_at": _utc_now_iso(),
+                            "attempts": attempts,
+                            "elapsed_seconds": round(elapsed, 2),
+                            "instance": safe_created,
+                        },
+                    )
+                else:
+                    completed_targets[target.display_name] = {
+                        "status": "created",
+                        "recorded_at": _utc_now_iso(),
+                        "attempts": attempts,
+                        "elapsed_seconds": round(elapsed, 2),
+                        "instance": safe_created,
+                    }
+                    _atomic_write_json(
+                        self.completed_path,
+                        {
+                            "all_completed": False,
+                            "completed_targets": completed_targets,
+                        },
+                    )
+
+                ip_info = self.oci_client.wait_and_get_instance_ips(
+                    instance_id=created["id"],
+                    compartment_id=target.compartment_id,
+                    timeout_seconds=rl.wait_for_public_ip_timeout_seconds,
+                )
+                merged_for_notify = {**created, **ip_info}
+                merged_for_disk = {**safe_created, **ip_info}
+                total_elapsed = self._clock() - start_time
+
+                if not is_multi:
+                    _atomic_write_json(
+                        self.completed_path,
+                        {
+                            "status": "created",
+                            "recorded_at": _utc_now_iso(),
+                            "attempts": attempts,
+                            "elapsed_seconds": round(total_elapsed, 2),
+                            "instance": merged_for_disk,
+                        },
+                    )
+                    self._notify_success_compat(
+                        merged_for_notify,
+                        attempts=attempts,
+                        elapsed_seconds=total_elapsed,
+                        target_index=1,
+                        total_targets=1,
+                    )
+                    self._maybe_send_private_key(target, merged_for_notify)
+                    logger.info(
+                        "抢机完成并已发送 Telegram 通知: id=%s public_ip=%s，服务退出。",
+                        merged_for_disk.get("id"),
+                        merged_for_disk.get("public_ip"),
+                    )
+                    return EXIT_SUCCESS
+
+                completed_targets[target.display_name] = {
+                    "status": "created",
+                    "recorded_at": _utc_now_iso(),
+                    "attempts": attempts,
+                    "elapsed_seconds": round(total_elapsed, 2),
+                    "instance": merged_for_disk,
+                }
+                all_done = len(completed_targets) >= len(targets)
+                _atomic_write_json(
+                    self.completed_path,
+                    {
+                        "all_completed": all_done,
+                        "completed_targets": completed_targets,
+                    },
+                )
+                self._notify_success_compat(
+                    merged_for_notify,
+                    attempts=attempts,
+                    elapsed_seconds=total_elapsed,
+                    target_index=idx,
+                    total_targets=len(targets),
+                )
+                self._maybe_send_private_key(target, merged_for_notify)
+                if not all_done:
+                    logger.info(
+                        "目标 %s 已完成，等待短间隔后切换至下一目标...",
+                        target.display_name,
+                    )
+                    self._sleep_interruptibly(min(30.0, float(rl.min_interval_seconds)))
+                break
+
+            if self._stop_event.is_set() and target.display_name not in completed_targets:
+                logger.info("抢机服务收到停止信号，已安全退出（当前目标 %s）。", target.display_name)
+                return EXIT_SUCCESS
+
+        if is_multi and len(completed_targets) >= len(targets):
+            self.notifier.notify_all_completed(
+                list(completed_targets.values()), account_label=self.cfg.account_label
+            )
+            logger.info("全部 %d 台目标实例已抢机完成，服务退出。", len(targets))
+        return EXIT_SUCCESS

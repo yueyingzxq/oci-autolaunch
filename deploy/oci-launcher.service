@@ -1,0 +1,22 @@
+[Unit]
+Description=OCI Auto Launcher (Anti-Risk-Control Instance Provisioner)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__WORKDIR__
+ExecStart=__PYTHON__ __WORKDIR__/oci_launcher.py -c __WORKDIR__/config.yaml --run
+Restart=on-failure
+# Exit code 2 indicates fatal config/auth/quota errors; do not crash-loop systemd
+RestartPreventExitStatus=2
+RestartSec=120
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
