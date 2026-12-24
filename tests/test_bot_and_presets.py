@@ -843,5 +843,161 @@ class TestRunnerManager(unittest.TestCase):
             self.assertEqual(store.list_runners(1001, "tokyo1")[0]["status"], "TERMINATED")
 
 
+class TestSnipeStatusTracking(unittest.TestCase):
+    def test_launcher_reports_tags_and_resumes_stats(self) -> None:
+        from src.oci_errors import ClassifiedError, ErrorAction
+
+        class FakeCapErr(Exception):
+            status = 500
+            code = "InternalError"
+            message = "Out of host capacity."
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                account_label="tokyo1",
+                instance=InstanceConfig(
+                    display_name="oci-arm-free",
+                    compartment_id="ocid1.tenancy..t",
+                    availability_domains=["AD-1"],
+                    subnet_id="ocid1.subnet..s",
+                    image_id="ocid1.image..i",
+                    shape=ARM_SHAPE,
+                    ocpus=4,
+                    memory_in_gbs=24,
+                    boot_volume_size_in_gbs=150,
+                    ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                ),
+                rate_limit=RateLimitConfig(heartbeat_interval_hours=0),
+                telegram=TelegramConfig(enabled=True, bot_token="tok", chat_id="1001"),
+                runtime=RuntimeConfig(
+                    state_dir=str(Path(tmp) / "state"),
+                    log_file=str(Path(tmp) / "logs" / "launcher.log"),
+                ),
+            )
+            # Pre-seed stats.json with 10 previous attempts to verify resume
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "stats.json").write_text(
+                json.dumps({"total_attempts": 10, "total_429": 1, "target_attempts": {"oci-arm-free": 10}}),
+                encoding="utf-8",
+            )
+
+            oci_client = MagicMock()
+            oci_client.get_self_instance_id.return_value = "ocid1.instance.oc1.ap-tokyo-1.runner"
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.launch_instance.side_effect = [
+                FakeCapErr(),
+                FakeCapErr(),
+                {
+                    "id": "ocid1.instance..arm",
+                    "display_name": "oci-arm-free",
+                    "availability_domain": "AD-1",
+                    "shape": ARM_SHAPE,
+                    "lifecycle_state": "PROVISIONING",
+                },
+            ]
+            oci_client.wait_and_get_instance_ips.return_value = {
+                "lifecycle_state": "RUNNING",
+                "public_ip": "1.2.3.4",
+                "private_ip": "10.0.0.2",
+            }
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=oci_client,
+                notifier=notifier,
+                sleep_fn=lambda _: None,
+                report_tags_every=2,
+            )
+            rc = svc.run()
+            self.assertEqual(rc, EXIT_SUCCESS)
+
+            # Should have reported startup + completion (attempts went 10 -> 13)
+            self.assertGreaterEqual(oci_client.update_instance_tags.call_count, 2)
+            last_tags = oci_client.update_instance_tags.call_args.args[1]
+            self.assertEqual(last_tags["oci_snipe_status"], "COMPLETED")
+            self.assertEqual(last_tags["oci_snipe_attempts"], "13")
+            self.assertEqual(last_tags["oci_snipe_target_attempts"], "13")
+            self.assertEqual(last_tags["oci_snipe_done"], "1/1")
+            self.assertEqual(last_tags["oci_snipe_429"], "1")
+
+            stats_on_disk = json.loads((state_dir / "stats.json").read_text("utf-8"))
+            self.assertEqual(stats_on_disk["total_attempts"], 13)
+
+    def test_get_account_and_all_sniping_statuses(self) -> None:
+        now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        pem1, fp1 = _generate_test_rsa_pem_and_fp()
+        pem2, fp2 = _generate_test_rsa_pem_and_fp()
+        cfg1 = f"[DEFAULT]\nuser=u1\nfingerprint={fp1}\ntenancy=t1\nregion=ap-tokyo-1\n"
+        cfg2 = f"[DEFAULT]\nuser=u2\nfingerprint={fp2}\ntenancy=t2\nregion=us-ashburn-1\n"
+
+        c1 = MagicMock()
+        c1.list_active_instances.return_value = [
+            {
+                "id": "ocid1.instance..r1",
+                "display_name": "oci-runner-tokyo1",
+                "shape": "VM.Standard.E4.Flex",
+                "lifecycle_state": "RUNNING",
+                "freeform_tags": {
+                    "oci_snipe_status": "RUNNING",
+                    "oci_snipe_target": "oci-arm-free",
+                    "oci_snipe_attempts": "48",
+                    "oci_snipe_target_attempts": "30",
+                    "oci_snipe_429": "2",
+                    "oci_snipe_done": "1/2",
+                    "oci_snipe_last_err": "out_of_host_capacity",
+                    "oci_snipe_started_at": (now - timedelta(hours=2)).isoformat(),
+                    "oci_snipe_updated_at": (now - timedelta(minutes=3)).isoformat(),
+                },
+            },
+            {
+                "id": "ocid1.instance..amd",
+                "display_name": "oci-amd-free",
+                "shape": AMD_FREE_SHAPE,
+                "lifecycle_state": "RUNNING",
+                "freeform_tags": {},
+            },
+        ]
+        c1.get_instance_detail.return_value = {"lifecycle_state": "TERMINATED"}
+
+        c2 = MagicMock()
+        c2.list_active_instances.side_effect = RuntimeError("temporary 401")
+
+        def factory(cfg_path: str):
+            return c1 if "tokyo1" in cfg_path else c2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg1, pem1)
+            store.save_account(1001, "ashburn1", cfg2, pem2)
+            store.add_runner(1001, "tokyo1", {"instance_id": "ocid1.instance..r1", "display_name": "oci-runner-tokyo1", "preset_key": "arm_amd_default"})
+            store.add_runner(1001, "tokyo1", {"instance_id": "ocid1.instance..gone", "display_name": "old-runner", "preset_key": "arm_only"})
+
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=factory)
+            st = mgr.get_account_snipe_status(1001, "tokyo1", now_utc=now)
+
+            self.assertEqual(len(st["active_runners"]), 1)
+            r = st["active_runners"][0]
+            self.assertEqual(r["total_attempts"], 48)
+            self.assertEqual(r["target_attempts"], 30)
+            self.assertEqual(r["rate_limit_hits"], 2)
+            self.assertEqual(r["done_progress"], "1/2")
+            self.assertEqual(r["current_target"], "oci-arm-free")
+            self.assertAlmostEqual(r["stale_minutes"], 3.0, places=1)
+            self.assertEqual(len(st["free_instances"]), 1)
+
+            # Terminated runner should have been auto-healed in store
+            runners_after = {x["instance_id"]: x["status"] for x in store.list_runners(1001, "tokyo1")}
+            self.assertEqual(runners_after["ocid1.instance..gone"], "TERMINATED")
+
+            # Batch query isolates c2 error while returning c1 live data
+            all_st = mgr.get_all_sniping_statuses(1001, now_utc=now)
+            by_acc = {x["account_name"]: x for x in all_st}
+            self.assertIn("tokyo1", by_acc)
+            self.assertIn("ashburn1", by_acc)
+            self.assertIn("401", by_acc["ashburn1"]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

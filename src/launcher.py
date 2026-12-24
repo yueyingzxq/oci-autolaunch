@@ -137,6 +137,7 @@ class LauncherService:
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
         rng_fn: Callable[[float, float], float] | None = None,
+        report_tags_every: int = 5,
     ) -> None:
         self.cfg = cfg
         self.oci_client = oci_client
@@ -144,10 +145,12 @@ class LauncherService:
         self._custom_sleep = sleep_fn
         self._clock = clock_fn or time.monotonic
         self._rng = rng_fn or random.uniform
+        self._report_tags_every = max(1, int(report_tags_every))
         self._stop_event = threading.Event()
         self.state_dir = Path(cfg.runtime.state_dir)
         self.lock_path = self.state_dir / "launcher.lock"
         self.completed_path = self.state_dir / "completed.json"
+        self.stats_path = self.state_dir / "stats.json"
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -251,6 +254,65 @@ class LauncherService:
         else:
             self.notifier.notify_fatal_error(reason, detail)
 
+    def _load_stats(self) -> dict[str, Any]:
+        raw = _load_completed_state(self.stats_path)
+        return {
+            "total_attempts": int(raw.get("total_attempts", 0) or 0),
+            "total_429": int(raw.get("total_429", 0) or 0),
+            "started_at_iso": str(raw.get("started_at_iso") or _utc_now_iso()),
+            "target_attempts": {
+                str(k): int(v or 0)
+                for k, v in (raw.get("target_attempts") or {}).items()
+            },
+            "last_status": str(raw.get("last_status") or "启动中"),
+        }
+
+    def _report_status_tags(
+        self,
+        stats: dict[str, Any],
+        status: str,
+        target_name: str,
+        target_attempts: int,
+        done_count: int,
+        total_targets: int,
+        last_status: str,
+    ) -> None:
+        updated_at = _utc_now_iso()
+        stats["last_status"] = last_status
+        stats["updated_at"] = updated_at
+        stats["status"] = status
+        try:
+            _atomic_write_json(self.stats_path, stats)
+        except Exception as exc:
+            logger.warning("写入 stats.json 失败: %s", exc)
+
+        get_self = getattr(self.oci_client, "get_self_instance_id", None)
+        update_tags = getattr(self.oci_client, "update_instance_tags", None)
+        if not callable(get_self) or not callable(update_tags):
+            return
+        try:
+            self_id = get_self()
+        except Exception:
+            return
+        if not isinstance(self_id, str) or not self_id.startswith("ocid1.instance."):
+            return
+
+        tags = {
+            "oci_snipe_status": status,
+            "oci_snipe_target": target_name,
+            "oci_snipe_attempts": str(stats["total_attempts"]),
+            "oci_snipe_target_attempts": str(target_attempts),
+            "oci_snipe_429": str(stats["total_429"]),
+            "oci_snipe_done": f"{done_count}/{total_targets}",
+            "oci_snipe_last_err": last_status[:160],
+            "oci_snipe_started_at": stats["started_at_iso"],
+            "oci_snipe_updated_at": updated_at,
+        }
+        try:
+            update_tags(self_id, tags)
+        except Exception as exc:
+            logger.warning("更新抢机状态标签失败: %s", exc)
+
     def run(self) -> int:
         self._install_signal_handlers()
         lock = ProcessLock(self.lock_path)
@@ -331,6 +393,8 @@ class LauncherService:
         start_time = self._clock()
         last_heartbeat = start_time
         started_notified = False
+        stats = self._load_stats()
+        done_count = len(completed_targets)
 
         for idx, target in enumerate(targets, start=1):
             if target.display_name in completed_targets:
@@ -421,11 +485,20 @@ class LauncherService:
             # Use target-specific ADs if provided
             target_ads = list(target.availability_domains) if target.availability_domains else ads
             ssh_key = ssh_keys[target.display_name]
-            attempts = 0
+            attempts = int(stats["target_attempts"].get(target.display_name, 0))
             consecutive_429 = 0
             total_429 = 0
             consecutive_unknown = 0
             last_status = "启动中"
+            self._report_status_tags(
+                stats,
+                status="RUNNING",
+                target_name=target.display_name,
+                target_attempts=attempts,
+                done_count=len(completed_targets),
+                total_targets=len(targets),
+                last_status=last_status,
+            )
 
             # Legacy single-target passes AppConfig to launch_instance; multi-target passes InstanceConfig
             launch_arg: Any = target if is_multi else self.cfg
@@ -433,6 +506,8 @@ class LauncherService:
             while not self._stop_event.is_set():
                 ad = target_ads[attempts % len(target_ads)]
                 attempts += 1
+                stats["total_attempts"] += 1
+                stats["target_attempts"][target.display_name] = attempts
                 logger.info(
                     "[%d/%d %s | 第 %d 次] 尝试创建实例 (%s)...",
                     idx,
@@ -466,6 +541,7 @@ class LauncherService:
                     elif classified.action == ErrorAction.BACKOFF_RATE_LIMIT:
                         consecutive_429 += 1
                         total_429 += 1
+                        stats["total_429"] += 1
                         consecutive_unknown = 0
                         raw_backoff = rl.too_many_requests_base_backoff_seconds * (
                             2 ** (consecutive_429 - 1)
@@ -520,6 +596,15 @@ class LauncherService:
                                     f"msg={classified.message}"
                                 )
                                 logger.error("达到连续未知错误阈值，停止服务: %s", detail)
+                                self._report_status_tags(
+                                    stats,
+                                    status="FATAL_STOP",
+                                    target_name=target.display_name,
+                                    target_attempts=attempts,
+                                    done_count=len(completed_targets),
+                                    total_targets=len(targets),
+                                    last_status="连续未知错误过多",
+                                )
                                 self._notify_fatal_compat("连续未知错误过多", detail)
                                 return EXIT_FATAL_STOP
                         else:
@@ -539,8 +624,37 @@ class LauncherService:
                             f"code={classified.code}, message={classified.message}"
                         )
                         logger.error("[%s | 第 %d 次] 致命错误，立即停止: %s", target.display_name, attempts, detail)
+                        self._report_status_tags(
+                            stats,
+                            status="FATAL_STOP",
+                            target_name=target.display_name,
+                            target_attempts=attempts,
+                            done_count=len(completed_targets),
+                            total_targets=len(targets),
+                            last_status=f"{classified.code}: {classified.message}",
+                        )
                         self._notify_fatal_compat(classified.code or "致命错误", detail)
                         return EXIT_FATAL_STOP
+
+                    if (
+                        classified.action == ErrorAction.BACKOFF_RATE_LIMIT
+                        or attempts == 1
+                        or attempts % self._report_tags_every == 0
+                    ):
+                        tag_status = (
+                            "RATE_LIMITED"
+                            if classified.action == ErrorAction.BACKOFF_RATE_LIMIT
+                            else "RUNNING"
+                        )
+                        self._report_status_tags(
+                            stats,
+                            status=tag_status,
+                            target_name=target.display_name,
+                            target_attempts=attempts,
+                            done_count=len(completed_targets),
+                            total_targets=len(targets),
+                            last_status=last_status,
+                        )
 
                     last_heartbeat = self._maybe_send_heartbeat(
                         start_time=start_time,
@@ -618,6 +732,15 @@ class LauncherService:
                         target_index=1,
                         total_targets=1,
                     )
+                    self._report_status_tags(
+                        stats,
+                        status="COMPLETED",
+                        target_name=target.display_name,
+                        target_attempts=attempts,
+                        done_count=1,
+                        total_targets=1,
+                        last_status="created",
+                    )
                     self._maybe_send_private_key(target, merged_for_notify)
                     logger.info(
                         "抢机完成并已发送 Telegram 通知: id=%s public_ip=%s，服务退出。",
@@ -648,6 +771,15 @@ class LauncherService:
                     target_index=idx,
                     total_targets=len(targets),
                 )
+                self._report_status_tags(
+                    stats,
+                    status="COMPLETED" if all_done else "RUNNING",
+                    target_name=target.display_name,
+                    target_attempts=attempts,
+                    done_count=len(completed_targets),
+                    total_targets=len(targets),
+                    last_status="created",
+                )
                 self._maybe_send_private_key(target, merged_for_notify)
                 if not all_done:
                     logger.info(
@@ -658,6 +790,15 @@ class LauncherService:
                 break
 
             if self._stop_event.is_set() and target.display_name not in completed_targets:
+                self._report_status_tags(
+                    stats,
+                    status="STOPPED",
+                    target_name=target.display_name,
+                    target_attempts=attempts,
+                    done_count=len(completed_targets),
+                    total_targets=len(targets),
+                    last_status="收到停止信号",
+                )
                 logger.info("抢机服务收到停止信号，已安全退出（当前目标 %s）。", target.display_name)
                 return EXIT_SUCCESS
 

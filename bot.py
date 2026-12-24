@@ -17,6 +17,7 @@ from src.bot_runner_mgr import RunnerManager
 from src.bot_store import AccountStore, validate_account_name
 from src.cloud_init import DEFAULT_CODE_ARCHIVE_URL
 from src.presets import PRESETS
+from src.telegram_notifier import format_duration
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,87 @@ def _esc(val: Any) -> str:
 def _is_private_chat(update: Any) -> bool:
     chat = getattr(update, "effective_chat", None)
     return bool(chat and getattr(chat, "type", "") == "private")
+
+
+def _format_snipe_status_label(runner: dict[str, Any]) -> str:
+    if not runner.get("has_telemetry"):
+        lc = runner.get("lifecycle_state", "UNKNOWN")
+        if lc == "PROVISIONING":
+            return "⏳ 初始化中（Cloud-Init 启动中）"
+        return f"ℹ️ 运行中但暂无次数上报（OCI 状态: {lc}）"
+    st = runner.get("snipe_status", "")
+    mapping = {
+        "RUNNING": "🔄 抢机中",
+        "RATE_LIMITED": "⚠️ 限流退避中",
+        "COMPLETED": "✅ 已全部完成",
+        "FATAL_STOP": "🛑 异常已停止",
+        "STOPPED": "⏹️ 已手动停止",
+    }
+    return mapping.get(st, f"ℹ️ {st}")
+
+
+def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
+    label = _format_snipe_status_label(runner)
+    lines = [
+        f"• 跳板机: <code>{_esc(runner.get('display_name'))}</code> ({_esc(runner.get('lifecycle_state'))})",
+        f"  状态: {label}",
+    ]
+    if runner.get("has_telemetry"):
+        total_att = runner.get("total_attempts", 0)
+        tgt_att = runner.get("target_attempts", 0)
+        tgt = runner.get("current_target") or "N/A"
+        done = runner.get("done_progress") or ""
+        hits_429 = runner.get("rate_limit_hits", 0)
+        prog_part = f" | 进度: {done}" if done else ""
+        lines.append(
+            f"  当前目标: <code>{_esc(tgt)}</code>{prog_part}"
+        )
+        lines.append(
+            f"  累计抢机: <b>{total_att}</b> 次（当前目标 {tgt_att} 次）| 429: {hits_429} 次"
+        )
+        uptime = runner.get("uptime_seconds")
+        stale = runner.get("stale_minutes")
+        time_parts: list[str] = []
+        if uptime is not None:
+            time_parts.append(f"已运行 {format_duration(uptime)}")
+        if stale is not None:
+            time_parts.append(f"上报于 {int(stale)} 分钟前")
+        if time_parts:
+            lines.append("  " + " | ".join(time_parts))
+        if stale is not None and stale > 20 and runner.get("snipe_status") == "RUNNING":
+            lines.append("  ⚠️ <i>超过 20 分钟未更新标签，可能正在长退避或进程异常</i>")
+        if detailed and runner.get("last_status"):
+            lines.append(f"  最近结果: <code>{_esc(runner['last_status'])}</code>")
+    elif detailed:
+        lines.append("  提示: 仅新版跳板机（从 GitHub 拉取最新代码）会自动上报抢机次数。")
+    return "\n".join(lines)
+
+
+def _format_account_status_card(status: dict[str, Any], detailed: bool = False) -> str:
+    acc = status["account_name"]
+    region = status.get("region", "")
+    header = f"<b>[{_esc(acc)}]</b> ({_esc(region)})"
+    if status.get("error"):
+        return f"{header}\n❌ 查询失败: <code>{_esc(str(status['error'])[:200])}</code>"
+
+    runners = status.get("active_runners") or []
+    parts = [header]
+    if not runners:
+        parts.append("• 当前无运行中的抢机跳板机")
+    else:
+        for r in runners:
+            parts.append(_format_runner_block(r, detailed=detailed))
+
+    if detailed:
+        free_insts = status.get("free_instances") or []
+        if free_insts:
+            parts.append("已有免费实例:")
+            for fi in free_insts:
+                parts.append(
+                    f"  ✅ <code>{_esc(fi.get('display_name'))}</code> | "
+                    f"<code>{_esc(fi.get('shape'))}</code> | {_esc(fi.get('lifecycle_state'))}"
+                )
+    return "\n".join(parts)
 
 
 def run_bot(config_path: str) -> int:
@@ -146,6 +228,9 @@ def run_bot(config_path: str) -> int:
                 ],
                 [
                     InlineKeyboardButton("🚀 发起抢机", callback_data="menu:snipe"),
+                    InlineKeyboardButton("📊 抢机状态", callback_data="menu:status"),
+                ],
+                [
                     InlineKeyboardButton("🖥️ 我的跳板机", callback_data="menu:runners"),
                 ],
             ]
@@ -249,6 +334,7 @@ def run_bot(config_path: str) -> int:
             "/add_account — 添加我的 OCI 账号\n"
             "/accounts — 查看/管理账号与网络\n"
             "/snipe — 选择账号与预设方案发起抢机\n"
+            "/status [账号] — 查询在抢账号状态与累计次数\n"
             "/runners — 管理我的临时 AMD 跳板机\n"
             "/instances [账号] — 查看活动实例\n"
             "/myid — 查看我的 Telegram User ID"
@@ -438,6 +524,126 @@ def run_bot(config_path: str) -> int:
             reply_markup=InlineKeyboardMarkup(kb),
         )
 
+    # --- Live Snipe Status ---
+    async def _reply_status_menu(target: Any, owner_id: int) -> None:
+        accounts = store.list_accounts(owner_id)
+        if not accounts:
+            await target.reply_text("你还没有保存任何 OCI 账号，发送 /add_account 添加。")
+            return
+        kb = [[InlineKeyboardButton("🔄 一键查询全部抢机账号", callback_data="st_all")]]
+        for a in accounts:
+            kb.append(
+                [InlineKeyboardButton(f"🔍 {a['name']} ({a['region']})", callback_data=f"st_acc:{a['name']}")]
+            )
+        await target.reply_text(
+            "📊 <b>抢机状态与次数查询</b>\n选择一键查询全部在抢账号，或点击指定账号查看详情：",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+
+    async def _reply_all_statuses(target: Any, owner_id: int) -> None:
+        accounts = store.list_accounts(owner_id)
+        if not accounts:
+            await target.reply_text("你还没有保存任何 OCI 账号，发送 /add_account 添加。")
+            return
+        await target.reply_text(f"⏳ 正在并发查询 {len(accounts)} 个账号的抢机状态...")
+
+        async def _query_one(acc: dict[str, Any]) -> dict[str, Any]:
+            name = acc["name"]
+            try:
+                return await asyncio.to_thread(mgr.get_account_snipe_status, owner_id, name)
+            except Exception as exc:
+                return {
+                    "account_name": name,
+                    "region": acc.get("region", ""),
+                    "active_runners": [],
+                    "free_instances": [],
+                    "error": str(exc),
+                }
+
+        all_res = await asyncio.gather(*(_query_one(a) for a in accounts))
+        active = [s for s in all_res if s.get("active_runners") or s.get("error")]
+        if not active:
+            kb = [
+                [InlineKeyboardButton("🔄 重新刷新", callback_data="st_all")],
+                [InlineKeyboardButton("🚀 发起抢机", callback_data="menu:snipe")],
+            ]
+            await target.reply_text(
+                f"📊 已检查全部 {len(accounts)} 个账号：当前没有正在抢机的跳板机。",
+                reply_markup=InlineKeyboardMarkup(kb),
+            )
+            return
+
+        total_attempts = sum(
+            r.get("total_attempts", 0)
+            for s in active
+            for r in (s.get("active_runners") or [])
+            if r.get("has_telemetry")
+        )
+        blocks = [_format_account_status_card(s, detailed=False) for s in active]
+        header = (
+            f"📊 <b>当前在抢账号汇总</b>（活跃 {len(active)} / 总账号 {len(accounts)} 个"
+            f" | 累计上报 {total_attempts} 次）\n"
+        )
+        kb = [[InlineKeyboardButton("🔄 刷新全部", callback_data="st_all")]]
+        row: list[InlineKeyboardButton] = []
+        for s in active:
+            acc = s["account_name"]
+            row.append(InlineKeyboardButton(f"🔍 {acc}", callback_data=f"st_acc:{acc}"))
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+        await target.reply_text(
+            header + "\n" + "\n\n".join(blocks),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+
+    async def _reply_account_status(target: Any, owner_id: int, acc_name: str) -> None:
+        await target.reply_text(f"⏳ 正在查询账号 <code>{_esc(acc_name)}</code> 的实时状态...", parse_mode="HTML")
+        try:
+            st = await asyncio.to_thread(mgr.get_account_snipe_status, owner_id, acc_name)
+        except Exception as exc:
+            await target.reply_text(
+                f"❌ 查询账号 <code>{_esc(acc_name)}</code> 失败:\n<pre>{_esc(exc)}</pre>",
+                parse_mode="HTML",
+            )
+            return
+        kb: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton("🔄 刷新该账号", callback_data=f"st_acc:{acc_name}"),
+                InlineKeyboardButton("📊 查询全部", callback_data="st_all"),
+            ]
+        ]
+        for r in st.get("active_runners") or []:
+            if r.get("tracked"):
+                suffix = r["instance_id"][-12:]
+                kb.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🗑️ 终结 {r['display_name']}",
+                            callback_data=f"term_ask:{acc_name}:{suffix}",
+                        )
+                    ]
+                )
+        await target.reply_text(
+            "📊 <b>账号抢机详情</b>\n\n" + _format_account_status_card(st, detailed=True),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+
+    async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await check_auth(update):
+            return
+        owner_id = update.effective_user.id
+        args = context.args or []
+        if args:
+            await _reply_account_status(update.effective_message, owner_id, args[0].strip())
+            return
+        await _reply_status_menu(update.effective_message, owner_id)
+
     # --- Runners Management ---
     async def show_runners(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await check_auth(update):
@@ -494,11 +700,24 @@ def run_bot(config_path: str) -> int:
         if data == "menu:snipe":
             await show_snipe_accounts(update, context)
             return
+        if data == "menu:status":
+            await query.answer()
+            await _reply_status_menu(query.message, owner_id)
+            return
         if data == "menu:runners":
             await show_runners(update, context)
             return
 
         await query.answer()
+
+        if data == "st_all":
+            await _reply_all_statuses(query.message, owner_id)
+            return
+
+        if data.startswith("st_acc:"):
+            acc_name = data.split(":", 1)[1]
+            await _reply_account_status(query.message, owner_id, acc_name)
+            return
 
         if data.startswith("inst:"):
             acc_name = data.split(":", 1)[1]
@@ -695,10 +914,16 @@ def run_bot(config_path: str) -> int:
             kb = [
                 [
                     InlineKeyboardButton(
+                        "📊 查看实时状态与次数",
+                        callback_data=f"st_acc:{acc_name}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
                         "🗑️ 抢完点此终结跳板机（含删盘）",
                         callback_data=f"term_ask:{acc_name}:{suffix}",
                     )
-                ]
+                ],
             ]
             await query.message.reply_text(
                 "✅ <b>临时 AMD 跳板机已创建，正在自动初始化抢机服务！</b>\n"
@@ -779,6 +1004,7 @@ def run_bot(config_path: str) -> int:
     app.add_handler(conv)
     app.add_handler(CommandHandler("accounts", show_accounts))
     app.add_handler(CommandHandler("snipe", show_snipe_accounts))
+    app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("runners", show_runners))
     app.add_handler(CommandHandler("instances", cmd_instances))
     app.add_handler(CallbackQueryHandler(handle_callback))

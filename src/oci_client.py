@@ -7,6 +7,7 @@ import logging
 import secrets
 import string
 import time
+import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +31,7 @@ _PASSWORD_ALPHABET = (
     "23456789"
     "@#%+=-_"
 )
+_UNSET = object()
 
 
 def generate_strong_password(length: int = 20) -> str:
@@ -99,6 +101,8 @@ class OciClientWrapper:
         self._compute: Any = None
         self._network: Any = None
         self._blockstorage: Any = None
+        self._self_instance_id: Any = _UNSET
+        self._base_freeform_tags: dict[str, str] | None = None
 
     def _ensure_initialized(self) -> None:
         if self._oci is not None:
@@ -310,6 +314,66 @@ class OciClientWrapper:
             all_warnings.extend(warns)
         return first_ads, all_warnings
 
+    def get_self_instance_id(self) -> str | None:
+        """Read current OCI instance OCID via IMDSv2 (cached; returns None off-OCI)."""
+        if self._self_instance_id is not _UNSET:
+            return self._self_instance_id
+        req = urllib.request.Request(
+            "http://169.254.169.254/opc/v2/instance/id",
+            headers={"Authorization": "Bearer Oracle"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                val = resp.read().decode("utf-8", errors="ignore").strip()
+                if val.startswith("ocid1.instance."):
+                    self._self_instance_id = val
+                    return val
+        except Exception:
+            pass
+        self._self_instance_id = None
+        return None
+
+    def update_instance_tags(
+        self, instance_id: str, snipe_tags: dict[str, str]
+    ) -> bool:
+        """Merge oci_snipe_* telemetry tags onto an instance without failing sniping."""
+        try:
+            self._ensure_initialized()
+            if self._base_freeform_tags is None:
+                inst = self._compute.get_instance(instance_id=instance_id).data
+                existing = dict(getattr(inst, "freeform_tags", None) or {})
+                self._base_freeform_tags = {
+                    k: str(v) for k, v in existing.items() if not k.startswith("oci_snipe_")
+                }
+            merged = dict(self._base_freeform_tags)
+            for k, v in snipe_tags.items():
+                merged[str(k)] = str(v)[:200]
+            details = self._oci.core.models.UpdateInstanceDetails(freeform_tags=merged)
+            self._compute.update_instance(
+                instance_id=instance_id,
+                update_instance_details=details,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("上报实例抢机状态标签失败（不影响抢机）: %s", exc)
+            return False
+
+    def get_instance_detail(self, instance_id: str) -> dict[str, Any]:
+        """Fetch live instance details including freeform_tags and time_created."""
+        self._ensure_initialized()
+        item = self._compute.get_instance(instance_id=instance_id).data
+        time_created = getattr(item, "time_created", None)
+        return {
+            "id": item.id,
+            "display_name": item.display_name,
+            "availability_domain": item.availability_domain,
+            "shape": item.shape,
+            "lifecycle_state": str(getattr(item, "lifecycle_state", "")).upper(),
+            "time_created": time_created.isoformat() if hasattr(time_created, "isoformat") else str(time_created or ""),
+            "freeform_tags": dict(getattr(item, "freeform_tags", None) or {}),
+        }
+
     def list_active_instances(self, compartment_id: str) -> list[dict[str, Any]]:
         """List all non-terminated instances in a compartment."""
         self._ensure_initialized()
@@ -320,6 +384,7 @@ class OciClientWrapper:
             if state in INACTIVE_STATES:
                 continue
             sc = getattr(item, "shape_config", None)
+            tc = getattr(item, "time_created", None)
             items.append(
                 {
                     "id": item.id,
@@ -329,6 +394,8 @@ class OciClientWrapper:
                     "ocpus": float(getattr(sc, "ocpus", 0.0) or 0.0) if sc else 1.0,
                     "memory_in_gbs": float(getattr(sc, "memory_in_gbs", 0.0) or 0.0) if sc else 1.0,
                     "lifecycle_state": state,
+                    "time_created": tc.isoformat() if hasattr(tc, "isoformat") else str(tc or ""),
+                    "freeform_tags": dict(getattr(item, "freeform_tags", None) or {}),
                 }
             )
         return items

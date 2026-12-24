@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -21,6 +22,60 @@ from .presets import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_snipe_tags(
+    tags: dict[str, Any] | None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Parse oci_snipe_* freeform tags into structured live telemetry."""
+    now = now_utc or datetime.now(timezone.utc)
+    t = tags or {}
+    status = str(t.get("oci_snipe_status", "") or "").strip()
+    if not status:
+        return {"has_telemetry": False}
+
+    started_dt = _parse_iso_utc(t.get("oci_snipe_started_at"))
+    updated_dt = _parse_iso_utc(t.get("oci_snipe_updated_at"))
+    uptime_seconds = (
+        max(0.0, (now - started_dt).total_seconds()) if started_dt else None
+    )
+    stale_minutes = (
+        max(0.0, (now - updated_dt).total_seconds() / 60.0) if updated_dt else None
+    )
+    return {
+        "has_telemetry": True,
+        "snipe_status": status,
+        "current_target": str(t.get("oci_snipe_target", "") or ""),
+        "total_attempts": _safe_int(t.get("oci_snipe_attempts"), 0),
+        "target_attempts": _safe_int(t.get("oci_snipe_target_attempts"), 0),
+        "rate_limit_hits": _safe_int(t.get("oci_snipe_429"), 0),
+        "done_progress": str(t.get("oci_snipe_done", "") or ""),
+        "last_status": str(t.get("oci_snipe_last_err", "") or ""),
+        "started_at": str(t.get("oci_snipe_started_at", "") or ""),
+        "updated_at": str(t.get("oci_snipe_updated_at", "") or ""),
+        "uptime_seconds": uptime_seconds,
+        "stale_minutes": stale_minutes,
+    }
 
 
 class RunnerManager:
@@ -309,3 +364,126 @@ class RunnerManager:
         _, client = self._get_client(owner_id, account_name)
         client.terminate_instance(instance_id, preserve_boot_volume=False)
         self.store.mark_runner_terminated(owner_id, account_name, instance_id)
+
+    def get_account_snipe_status(
+        self,
+        owner_id: int | str,
+        account_name: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate live jump-host snipe telemetry and free-instance summary for one account."""
+        acc, client = self._get_client(owner_id, account_name)
+        tenancy = acc["tenancy"]
+        active_instances = client.list_active_instances(tenancy)
+        active_by_id = {str(i.get("id")): i for i in active_instances}
+
+        tracked = [
+            r
+            for r in self.store.list_runners(owner_id, account_name)
+            if r.get("status") != "TERMINATED"
+        ]
+        seen_runner_ids: set[str] = set()
+        active_runners: list[dict[str, Any]] = []
+
+        for r in tracked:
+            iid = str(r.get("instance_id", ""))
+            detail: dict[str, Any] | None = active_by_id.get(iid)
+            if detail is None and hasattr(client, "get_instance_detail"):
+                try:
+                    fetched = client.get_instance_detail(iid)
+                    if fetched.get("lifecycle_state") in {"TERMINATED", "TERMINATING"}:
+                        self.store.mark_runner_terminated(owner_id, account_name, iid)
+                        continue
+                    detail = fetched
+                except Exception as exc:
+                    status_code = getattr(exc, "status", None)
+                    if status_code == 404:
+                        self.store.mark_runner_terminated(owner_id, account_name, iid)
+                        continue
+                    logger.warning("查询跳板机 %s 详情失败: %s", iid, exc)
+                    detail = {
+                        "id": iid,
+                        "display_name": r.get("display_name", ""),
+                        "shape": r.get("shape", ""),
+                        "lifecycle_state": "UNKNOWN",
+                        "freeform_tags": {},
+                    }
+            elif detail is None:
+                self.store.mark_runner_terminated(owner_id, account_name, iid)
+                continue
+
+            seen_runner_ids.add(iid)
+            telemetry = parse_snipe_tags(detail.get("freeform_tags"), now_utc=now_utc)
+            active_runners.append(
+                {
+                    "instance_id": iid,
+                    "display_name": detail.get("display_name") or r.get("display_name", ""),
+                    "shape": detail.get("shape") or r.get("shape", ""),
+                    "lifecycle_state": detail.get("lifecycle_state", "UNKNOWN"),
+                    "preset_key": r.get("preset_key", ""),
+                    "tracked": True,
+                    **telemetry,
+                }
+            )
+
+        # Also include untracked active instances that report oci_snipe_status tags
+        for inst in active_instances:
+            iid = str(inst.get("id", ""))
+            if iid in seen_runner_ids:
+                continue
+            tags = inst.get("freeform_tags") or {}
+            if tags.get("oci_snipe_status"):
+                telemetry = parse_snipe_tags(tags, now_utc=now_utc)
+                active_runners.append(
+                    {
+                        "instance_id": iid,
+                        "display_name": inst.get("display_name", ""),
+                        "shape": inst.get("shape", ""),
+                        "lifecycle_state": inst.get("lifecycle_state", "UNKNOWN"),
+                        "preset_key": "",
+                        "tracked": False,
+                        **telemetry,
+                    }
+                )
+                seen_runner_ids.add(iid)
+
+        free_instances = [
+            inst
+            for inst in active_instances
+            if inst.get("shape") in FREE_SHAPES and str(inst.get("id", "")) not in seen_runner_ids
+        ]
+
+        return {
+            "account_name": account_name,
+            "region": acc.get("region", ""),
+            "active_runners": active_runners,
+            "free_instances": free_instances,
+            "error": "",
+        }
+
+    def get_all_sniping_statuses(
+        self,
+        owner_id: int | str,
+        include_idle: bool = False,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query live snipe status across all saved accounts of owner_id (isolating per-account errors)."""
+        results: list[dict[str, Any]] = []
+        for acc in self.store.list_accounts(owner_id):
+            acc_name = acc["name"]
+            try:
+                st = self.get_account_snipe_status(owner_id, acc_name, now_utc=now_utc)
+            except Exception as exc:
+                results.append(
+                    {
+                        "account_name": acc_name,
+                        "region": acc.get("region", ""),
+                        "active_runners": [],
+                        "free_instances": [],
+                        "error": str(exc),
+                    }
+                )
+                continue
+            if include_idle or st["active_runners"]:
+                results.append(st)
+        return results
