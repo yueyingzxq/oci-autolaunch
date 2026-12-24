@@ -64,11 +64,15 @@ def _format_snipe_status_label(runner: dict[str, Any]) -> str:
         "FATAL_STOP": "🛑 异常已停止",
         "STOPPED": "⏹️ 已手动停止",
     }
-    return mapping.get(st, f"ℹ️ {st}")
+    label = mapping.get(st, f"ℹ️ {st}")
+    if runner.get("telemetry_source") == "audit":
+        label += "（审计日志统计）"
+    return label
 
 
 def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
     label = _format_snipe_status_label(runner)
+    is_audit = runner.get("telemetry_source") == "audit"
     lines = [
         f"• 跳板机: <code>{_esc(runner.get('display_name'))}</code> ({_esc(runner.get('lifecycle_state'))})",
         f"  状态: {label}",
@@ -83,24 +87,38 @@ def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
         lines.append(
             f"  当前目标: <code>{_esc(tgt)}</code>{prog_part}"
         )
-        lines.append(
-            f"  累计抢机: <b>{total_att}</b> 次（当前目标 {tgt_att} 次）| 429: {hits_429} 次"
-        )
+        if is_audit:
+            win_note = runner.get("audit_window_note") or "审计日志"
+            lines.append(
+                f"  累计抢机: <b>{total_att}</b> 次（{_esc(win_note)}）| 429: {hits_429} 次"
+            )
+        else:
+            lines.append(
+                f"  累计抢机: <b>{total_att}</b> 次（当前目标 {tgt_att} 次）| 429: {hits_429} 次"
+            )
         uptime = runner.get("uptime_seconds")
         stale = runner.get("stale_minutes")
         time_parts: list[str] = []
         if uptime is not None:
             time_parts.append(f"已运行 {format_duration(uptime)}")
         if stale is not None:
-            time_parts.append(f"上报于 {int(stale)} 分钟前")
+            stale_label = "最近请求" if is_audit else "上报于"
+            time_parts.append(f"{stale_label} {int(stale)} 分钟前")
         if time_parts:
             lines.append("  " + " | ".join(time_parts))
-        if stale is not None and stale > 20 and runner.get("snipe_status") == "RUNNING":
-            lines.append("  ⚠️ <i>超过 20 分钟未更新标签，可能正在长退避或进程异常</i>")
+        stale_threshold = 25 if is_audit else 20
+        if stale is not None and stale > stale_threshold and runner.get("snipe_status") == "RUNNING":
+            lines.append("  ⚠️ <i>超过阈值未见新活动，可能正在长退避或进程异常</i>")
         if detailed and runner.get("last_status"):
             lines.append(f"  最近结果: <code>{_esc(runner['last_status'])}</code>")
-    elif detailed:
-        lines.append("  提示: 仅新版跳板机（从 GitHub 拉取最新代码）会自动上报抢机次数。")
+        if detailed and is_audit:
+            lines.append("  数据来源: OCI 审计日志（通常有 2~10 分钟入库延迟）")
+    else:
+        uptime = runner.get("uptime_seconds")
+        if uptime is not None:
+            lines.append(f"  已运行 {format_duration(uptime)}")
+        if detailed:
+            lines.append("  提示: 审计日志暂未查到 LaunchInstance 记录（可能刚开机或延迟入库）。")
     return "\n".join(lines)
 
 

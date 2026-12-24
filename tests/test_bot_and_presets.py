@@ -999,5 +999,118 @@ class TestSnipeStatusTracking(unittest.TestCase):
             self.assertIn("401", by_acc["ashburn1"]["error"])
 
 
+class TestOciAuditFallback(unittest.TestCase):
+    def _ev(self, event_type: str, ev_time: datetime, resource_name: str, status: str = "", message: str = ""):
+        return SimpleNamespace(
+            event_type=event_type,
+            event_time=ev_time,
+            data=SimpleNamespace(
+                event_name="LaunchInstance",
+                resource_name=resource_name,
+                response=SimpleNamespace(status=status, message=message),
+                request=None,
+            ),
+        )
+
+    def test_deduplicates_begin_end_paginates_and_excludes_runner(self) -> None:
+        from src.oci_audit import query_audit_launch_stats
+
+        now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        start = now - timedelta(hours=2)
+
+        page1 = SimpleNamespace(
+            data=[
+                # Runner creation itself -> MUST be excluded
+                self._ev("com.oraclecloud.computeapi.launchinstance.end", start + timedelta(minutes=1), "oci-runner-acc-1", "200", "OK"),
+                # Attempt 1: begin + end -> MUST count once
+                self._ev("com.oraclecloud.computeapi.launchinstance.begin", start + timedelta(minutes=5), "oci-arm-free"),
+                self._ev("com.oraclecloud.computeapi.launchinstance.end", start + timedelta(minutes=5, seconds=2), "oci-arm-free", "500", "Out of host capacity."),
+                # Attempt 2: 429
+                self._ev("com.oraclecloud.computeapi.launchinstance.end", start + timedelta(minutes=20), "oci-arm-free", "429", "TooManyRequests"),
+            ],
+            headers={"opc-next-page": "page2"},
+        )
+        page2 = SimpleNamespace(
+            data=[
+                # Attempt 3: 500
+                self._ev("com.oraclecloud.computeapi.launchinstance.end", now - timedelta(minutes=4), "oci-arm-free", "500", "Out of host capacity."),
+                # Unrelated event -> ignored
+                SimpleNamespace(event_type="com.oraclecloud.computeapi.listinstances.end", event_time=now, data=SimpleNamespace()),
+            ],
+            headers={},
+        )
+        audit_client = MagicMock()
+        audit_client.list_events.side_effect = [page1, page2]
+        oci_mod = SimpleNamespace(audit=SimpleNamespace(AuditClient=lambda cfg: audit_client))
+        fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = ({"tenancy": "t1"}, oci_mod)
+
+        res = query_audit_launch_stats(
+            fake_client, "t1", start_time=start, now_utc=now, exclude_display_names={"oci-runner-acc-1"}
+        )
+        self.assertTrue(res["has_telemetry"])
+        self.assertEqual(res["telemetry_source"], "audit")
+        self.assertEqual(res["total_attempts"], 3)
+        self.assertEqual(res["rate_limit_hits"], 1)
+        self.assertEqual(res["capacity_errors"], 2)
+        self.assertEqual(res["current_target"], "oci-arm-free")
+        self.assertEqual(res["snipe_status"], "RUNNING")
+        self.assertAlmostEqual(res["stale_minutes"], 4.0, places=1)
+        self.assertAlmostEqual(res["uptime_seconds"], 7200.0, places=1)
+        self.assertEqual(audit_client.list_events.call_count, 2)
+
+    def test_runner_manager_uses_audit_only_when_tags_missing(self) -> None:
+        now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg = f"[DEFAULT]\nuser=u1\nfingerprint={fp}\ntenancy=t1\nregion=ap-tokyo-1\n"
+
+        # Case 1: Legacy runner without tags -> calls Audit API
+        audit_client = MagicMock()
+        audit_client.list_events.return_value = SimpleNamespace(
+            data=[
+                self._ev("com.oraclecloud.computeapi.launchinstance.end", now - timedelta(minutes=5), "oci-arm-free", "500", "Out of host capacity."),
+                self._ev("com.oraclecloud.computeapi.launchinstance.end", now - timedelta(minutes=3), "oci-arm-free", "500", "Out of host capacity."),
+            ],
+            headers={},
+        )
+        oci_mod = SimpleNamespace(audit=SimpleNamespace(AuditClient=lambda cfg: audit_client))
+        fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = ({"tenancy": "t1"}, oci_mod)
+        fake_client.list_active_instances.return_value = [
+            {
+                "id": "ocid1.inst..legacy",
+                "display_name": "oci-runner-legacy",
+                "shape": "VM.Standard.E4.Flex",
+                "lifecycle_state": "RUNNING",
+                "time_created": (now - timedelta(hours=3)).isoformat(),
+                "freeform_tags": {},
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg, pem)
+            store.add_runner(1001, "tokyo1", {"instance_id": "ocid1.inst..legacy", "display_name": "oci-runner-legacy"})
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=lambda _: fake_client)
+
+            st = mgr.get_account_snipe_status(1001, "tokyo1", now_utc=now)
+            r = st["active_runners"][0]
+            self.assertTrue(r["has_telemetry"])
+            self.assertEqual(r["telemetry_source"], "audit")
+            self.assertEqual(r["total_attempts"], 2)
+            self.assertEqual(audit_client.list_events.call_count, 1)
+
+            # Case 2: Tagged runner -> skips Audit API
+            audit_client.list_events.reset_mock()
+            fake_client.list_active_instances.return_value[0]["freeform_tags"] = {
+                "oci_snipe_status": "RUNNING",
+                "oci_snipe_attempts": "99",
+            }
+            st2 = mgr.get_account_snipe_status(1001, "tokyo1", now_utc=now)
+            self.assertEqual(st2["active_runners"][0]["telemetry_source"], "tags")
+            self.assertEqual(st2["active_runners"][0]["total_attempts"], 99)
+            audit_client.list_events.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from typing import Any, Callable
 from .bot_store import AccountStore
 from .cloud_init import DEFAULT_CODE_ARCHIVE_URL, generate_runner_cloud_init
 from .config import InstanceConfig
+from .oci_audit import query_audit_launch_stats
 from .oci_billing import check_trial_credit_eligibility
 from .oci_client import OciClientWrapper
 from .oci_network import ensure_public_network_ready, inspect_public_network
@@ -64,6 +65,7 @@ def parse_snipe_tags(
     )
     return {
         "has_telemetry": True,
+        "telemetry_source": "tags",
         "snipe_status": status,
         "current_target": str(t.get("oci_snipe_target", "") or ""),
         "total_attempts": _safe_int(t.get("oci_snipe_attempts"), 0),
@@ -413,13 +415,36 @@ class RunnerManager:
                 continue
 
             seen_runner_ids.add(iid)
+            display_name = detail.get("display_name") or r.get("display_name", "")
+            lifecycle_state = detail.get("lifecycle_state", "UNKNOWN")
             telemetry = parse_snipe_tags(detail.get("freeform_tags"), now_utc=now_utc)
+            if not telemetry.get("has_telemetry"):
+                now = now_utc or datetime.now(timezone.utc)
+                start_dt = _parse_iso_utc(detail.get("time_created")) or _parse_iso_utc(
+                    r.get("recorded_at")
+                )
+                if (
+                    lifecycle_state == "RUNNING"
+                    and start_dt is not None
+                    and hasattr(client, "get_raw_config_and_oci")
+                ):
+                    audit_stats = query_audit_launch_stats(
+                        client,
+                        tenancy,
+                        start_time=start_dt,
+                        now_utc=now,
+                        exclude_display_names={str(display_name)},
+                    )
+                    telemetry.update(audit_stats)
+                elif start_dt is not None:
+                    telemetry["uptime_seconds"] = max(0.0, (now - start_dt).total_seconds())
+
             active_runners.append(
                 {
                     "instance_id": iid,
-                    "display_name": detail.get("display_name") or r.get("display_name", ""),
+                    "display_name": display_name,
                     "shape": detail.get("shape") or r.get("shape", ""),
-                    "lifecycle_state": detail.get("lifecycle_state", "UNKNOWN"),
+                    "lifecycle_state": lifecycle_state,
                     "preset_key": r.get("preset_key", ""),
                     "tracked": True,
                     **telemetry,
