@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -90,12 +91,14 @@ class RunnerManager:
         client_factory: Callable[[str], Any] | None = None,
         runner_boot_volume_gb: int = 50,
         code_archive_url: str = DEFAULT_CODE_ARCHIVE_URL,
+        report_webhook_url: str = "",
     ) -> None:
         self.store = store
         self.project_root = Path(project_root).resolve()
         self._client_factory = client_factory or (lambda cfg_path: OciClientWrapper(cfg_path))
         self.runner_boot_volume_gb = max(50, int(runner_boot_volume_gb))
         self.code_archive_url = (code_archive_url or DEFAULT_CODE_ARCHIVE_URL).strip()
+        self.report_webhook_url = (report_webhook_url or "").strip()
 
     def _get_client(self, owner_id: int | str, account_name: str) -> tuple[dict[str, Any], Any]:
         acc = self.store.get_account(owner_id, account_name)
@@ -105,10 +108,14 @@ class RunnerManager:
     def verify_account_connection(
         self, owner_id: int | str, account_name: str
     ) -> dict[str, Any]:
+        """Lightweight single-call connectivity check (only lists availability domains)."""
         acc, client = self._get_client(owner_id, account_name)
-        return client.discover_resources(
-            shape="VM.Standard.A1.Flex", compartment_id=acc["tenancy"]
-        )
+        ads = client.list_availability_domains(acc["tenancy"])
+        return {
+            "region": acc.get("region", ""),
+            "tenancy_id": acc["tenancy"],
+            "availability_domains": ads,
+        }
 
     def prepare_account_network(
         self, owner_id: int | str, account_name: str
@@ -130,10 +137,8 @@ class RunnerManager:
         preset = get_preset(preset_key)
         acc, client = self._get_client(owner_id, account_name)
         tenancy = acc["tenancy"]
-        discovered = client.discover_resources(
-            shape="VM.Standard.A1.Flex", compartment_id=tenancy
-        )
-        ads = discovered.get("availability_domains") or []
+        # Use single AD listing call instead of full discover_resources to minimize OCI calls
+        ads = client.list_availability_domains(tenancy)
         errors: list[str] = []
         warnings: list[str] = []
 
@@ -259,7 +264,7 @@ class RunnerManager:
             "ok": len(errors) == 0,
             "errors": errors,
             "warnings": warnings,
-            "region": discovered.get("region", acc["region"]),
+            "region": acc.get("region", ""),
             "tenancy": tenancy,
             "ads": ads,
             "subnet": net_status.get("subnet"),
@@ -301,6 +306,10 @@ class RunnerManager:
         runner_image_id = client.resolve_latest_ubuntu_image(acc["tenancy"], runner_shape)
         effective_targets = quota["effective_targets"]
 
+        ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        runner_name = f"oci-runner-{account_name}-{ts}"
+        report_token = secrets.token_hex(24) if self.report_webhook_url else ""
+
         _, user_data_b64 = generate_runner_cloud_init(
             project_root=self.project_root,
             account_label=account_name,
@@ -317,10 +326,11 @@ class RunnerManager:
             rate_limit_overrides=rate_limit_overrides,
             telegram_api_base=telegram_api_base,
             code_archive_url=self.code_archive_url,
+            report_webhook_url=self.report_webhook_url,
+            report_token=report_token,
+            runner_name=runner_name,
         )
 
-        ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-        runner_name = f"oci-runner-{account_name}-{ts}"
         is_flex = runner_shape.endswith(".Flex")
         runner_cfg = InstanceConfig(
             display_name=runner_name,
@@ -343,6 +353,15 @@ class RunnerManager:
             user_data_b64=user_data_b64,
         )
 
+        if report_token:
+            self.store.register_report_token(
+                token=report_token,
+                owner_id=owner_id,
+                account_name=account_name,
+                runner_name=runner_name,
+                instance_id=created["id"],
+            )
+
         record = {
             "instance_id": created["id"],
             "display_name": created["display_name"],
@@ -354,6 +373,7 @@ class RunnerManager:
             "login_mode": login_mode,
             "cloud_init_b64_bytes": len(user_data_b64),
             "network_actions": net_result["actions_taken"],
+            "push_enabled": bool(report_token),
             "status": "ACTIVE",
         }
         self.store.add_runner(owner_id, account_name, record)
@@ -366,6 +386,107 @@ class RunnerManager:
         _, client = self._get_client(owner_id, account_name)
         client.terminate_instance(instance_id, preserve_boot_volume=False)
         self.store.mark_runner_terminated(owner_id, account_name, instance_id)
+
+    def get_local_account_status(
+        self,
+        owner_id: int | str,
+        account_name: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return runner status strictly from local pushed cache (ZERO OCI API calls)."""
+        now = now_utc or datetime.now(timezone.utc)
+        acc = self.store.get_account(owner_id, account_name)
+        live_map = self.store.get_live_statuses(owner_id, account_name)
+        tracked = [
+            r
+            for r in self.store.list_runners(owner_id, account_name)
+            if r.get("status") != "TERMINATED"
+        ]
+
+        active_runners: list[dict[str, Any]] = []
+        created_instances: list[dict[str, Any]] = []
+        seen_created_ids: set[str] = set()
+
+        for r in tracked:
+            iid = str(r.get("instance_id", ""))
+            rname = str(r.get("display_name", ""))
+            push = live_map.get(iid) or live_map.get(rname)
+
+            started_dt = _parse_iso_utc((push or {}).get("started_at")) or _parse_iso_utc(
+                r.get("recorded_at")
+            )
+            uptime_seconds = (
+                max(0.0, (now - started_dt).total_seconds()) if started_dt else None
+            )
+
+            if push:
+                recv_dt = _parse_iso_utc(push.get("received_at") or push.get("updated_at"))
+                stale_minutes = (
+                    max(0.0, (now - recv_dt).total_seconds() / 60.0) if recv_dt else None
+                )
+                for ci in push.get("created_instances") or []:
+                    cid = str(ci.get("id") or ci.get("display_name") or "")
+                    if cid and cid not in seen_created_ids:
+                        seen_created_ids.add(cid)
+                        created_instances.append(ci)
+                active_runners.append(
+                    {
+                        "instance_id": iid,
+                        "display_name": rname,
+                        "shape": r.get("shape", ""),
+                        "lifecycle_state": "ACTIVE",
+                        "preset_key": r.get("preset_key", ""),
+                        "tracked": True,
+                        "has_telemetry": True,
+                        "telemetry_source": "push",
+                        "snipe_status": push.get("status", "RUNNING"),
+                        "current_target": push.get("current_target") or ", ".join(r.get("targets") or []),
+                        "total_attempts": int(push.get("total_attempts", 0) or 0),
+                        "target_attempts": int(push.get("target_attempts", 0) or 0),
+                        "rate_limit_hits": int(push.get("rate_limit_hits", 0) or 0),
+                        "done_progress": str(push.get("done_progress", "") or ""),
+                        "last_status": str(push.get("last_status", "") or ""),
+                        "uptime_seconds": uptime_seconds,
+                        "stale_minutes": stale_minutes,
+                    }
+                )
+            else:
+                active_runners.append(
+                    {
+                        "instance_id": iid,
+                        "display_name": rname,
+                        "shape": r.get("shape", ""),
+                        "lifecycle_state": "ACTIVE",
+                        "preset_key": r.get("preset_key", ""),
+                        "tracked": True,
+                        "has_telemetry": False,
+                        "telemetry_source": "push" if r.get("push_enabled") else "legacy",
+                        "uptime_seconds": uptime_seconds,
+                    }
+                )
+
+        return {
+            "account_name": account_name,
+            "region": acc.get("region", ""),
+            "active_runners": active_runners,
+            "free_instances": created_instances,
+            "data_source": "local_push",
+            "error": "",
+        }
+
+    def get_all_local_statuses(
+        self,
+        owner_id: int | str,
+        include_idle: bool = False,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return status of all accounts strictly from local cache (ZERO OCI API calls)."""
+        results: list[dict[str, Any]] = []
+        for acc in self.store.list_accounts(owner_id):
+            st = self.get_local_account_status(owner_id, acc["name"], now_utc=now_utc)
+            if include_idle or st["active_runners"]:
+                results.append(st)
+        return results
 
     def get_account_snipe_status(
         self,

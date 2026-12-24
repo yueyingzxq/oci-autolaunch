@@ -61,6 +61,9 @@ def generate_runner_cloud_init(
     rate_limit_overrides: dict[str, Any] | None = None,
     telegram_api_base: str = "https://api.telegram.org",
     code_archive_url: str = DEFAULT_CODE_ARCHIVE_URL,
+    report_webhook_url: str = "",
+    report_token: str = "",
+    runner_name: str = "",
 ) -> tuple[str, str]:
     """Generate a compact cloud-init script and single-pass gzip+base64 user_data.
 
@@ -134,6 +137,13 @@ def generate_runner_cloud_init(
             "state_dir": "/home/ubuntu/oci-auto-launcher/state",
             "log_file": "/home/ubuntu/oci-auto-launcher/logs/launcher.log",
             "stop_if_instance_exists": True,
+        },
+        "report": {
+            "webhook_url": (report_webhook_url or "").strip(),
+            "token": (report_token or "").strip(),
+            "runner_name": (runner_name or "").strip(),
+            "enable_oci_tags": False,
+            "report_every_attempts": 5,
         },
     }
 

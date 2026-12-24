@@ -17,6 +17,7 @@ from src.bot_runner_mgr import RunnerManager
 from src.bot_store import AccountStore, validate_account_name
 from src.cloud_init import DEFAULT_CODE_ARCHIVE_URL
 from src.presets import PRESETS
+from src.report_server import StatusReportServer
 from src.telegram_notifier import format_duration
 
 logger = logging.getLogger(__name__)
@@ -52,10 +53,13 @@ def _is_private_chat(update: Any) -> bool:
 
 def _format_snipe_status_label(runner: dict[str, Any]) -> str:
     if not runner.get("has_telemetry"):
+        src = runner.get("telemetry_source", "")
         lc = runner.get("lifecycle_state", "UNKNOWN")
-        if lc == "PROVISIONING":
-            return "⏳ 初始化中（Cloud-Init 启动中）"
-        return f"ℹ️ 运行中但暂无次数上报（OCI 状态: {lc}）"
+        if src == "push" or lc == "PROVISIONING":
+            return "⏳ 等待跳板机首次主动推送（初始化中）"
+        if src == "legacy":
+            return "ℹ️ 旧版跳板机（未启用主动推送；可点下方手动查一次 OCI）"
+        return f"ℹ️ 暂无次数上报（OCI 状态: {lc}）"
     st = runner.get("snipe_status", "")
     mapping = {
         "RUNNING": "🔄 抢机中",
@@ -65,14 +69,19 @@ def _format_snipe_status_label(runner: dict[str, Any]) -> str:
         "STOPPED": "⏹️ 已手动停止",
     }
     label = mapping.get(st, f"ℹ️ {st}")
-    if runner.get("telemetry_source") == "audit":
-        label += "（审计日志统计）"
+    src = runner.get("telemetry_source", "")
+    if src == "audit":
+        label += "（审计日志）"
+    elif src == "push":
+        label += "（主动推送）"
     return label
 
 
 def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
     label = _format_snipe_status_label(runner)
-    is_audit = runner.get("telemetry_source") == "audit"
+    src = runner.get("telemetry_source", "")
+    is_audit = src == "audit"
+    is_push = src == "push"
     lines = [
         f"• 跳板机: <code>{_esc(runner.get('display_name'))}</code> ({_esc(runner.get('lifecycle_state'))})",
         f"  状态: {label}",
@@ -102,23 +111,25 @@ def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
         if uptime is not None:
             time_parts.append(f"已运行 {format_duration(uptime)}")
         if stale is not None:
-            stale_label = "最近请求" if is_audit else "上报于"
+            stale_label = "最近请求" if is_audit else ("收到推送" if is_push else "上报于")
             time_parts.append(f"{stale_label} {int(stale)} 分钟前")
         if time_parts:
             lines.append("  " + " | ".join(time_parts))
         stale_threshold = 25 if is_audit else 20
         if stale is not None and stale > stale_threshold and runner.get("snipe_status") == "RUNNING":
-            lines.append("  ⚠️ <i>超过阈值未见新活动，可能正在长退避或进程异常</i>")
+            lines.append("  ⚠️ <i>超过阈值未见新推送/活动，可能正在长退避或进程异常</i>")
         if detailed and runner.get("last_status"):
             lines.append(f"  最近结果: <code>{_esc(runner['last_status'])}</code>")
         if detailed and is_audit:
-            lines.append("  数据来源: OCI 审计日志（通常有 2~10 分钟入库延迟）")
+            lines.append("  数据来源: OCI 审计日志（手动单账号查询，2~10 分钟延迟）")
+        elif detailed and is_push:
+            lines.append("  数据来源: 跳板机主动推送本地缓存（0 次调 OCI）")
     else:
         uptime = runner.get("uptime_seconds")
         if uptime is not None:
             lines.append(f"  已运行 {format_duration(uptime)}")
-        if detailed:
-            lines.append("  提示: 审计日志暂未查到 LaunchInstance 记录（可能刚开机或延迟入库）。")
+        if detailed and src == "legacy":
+            lines.append("  提示: 老跳板机无主动推送，可点击「手动查一次 OCI」查看审计统计。")
     return "\n".join(lines)
 
 
@@ -180,12 +191,22 @@ def run_bot(config_path: str) -> int:
     static_allowed_ids = {int(x) for x in (tg_cfg.get("allowed_user_ids") or [])}
     storage_cfg = bot_cfg.get("storage") or {}
     runner_defaults = bot_cfg.get("runner_defaults") or {}
+    rep_srv_cfg = bot_cfg.get("report_server") or {}
 
     data_dir = Path(storage_cfg.get("data_dir", "./bot_data"))
     if not data_dir.is_absolute():
         data_dir = (Path(config_path).expanduser().resolve().parent / data_dir).resolve()
 
     store = AccountStore(data_dir)
+    report_server: StatusReportServer | None = None
+    report_public_url = ""
+    if bool(rep_srv_cfg.get("enabled", False)):
+        listen_host = str(rep_srv_cfg.get("listen_host", "0.0.0.0"))
+        listen_port = int(rep_srv_cfg.get("listen_port", 18765))
+        report_server = StatusReportServer(store=store, host=listen_host, port=listen_port)
+        report_server.start()
+        report_public_url = str(rep_srv_cfg.get("public_url", "") or "").strip()
+
     mgr = RunnerManager(
         store=store,
         project_root=PROJECT_ROOT,
@@ -193,6 +214,7 @@ def run_bot(config_path: str) -> int:
         code_archive_url=str(
             runner_defaults.get("code_archive_url") or DEFAULT_CODE_ARCHIVE_URL
         ),
+        report_webhook_url=report_public_url,
     )
 
     async def check_auth(update: Update, require_private: bool = True) -> bool:
@@ -443,8 +465,7 @@ def run_bot(config_path: str) -> int:
         await update.effective_message.reply_text(
             f"✅ 账号 <code>{_esc(name)}</code> 添加并验证成功！\n"
             f"Region: <code>{_esc(meta['region'])}</code>\n"
-            f"可用区数量: {len(info.get('availability_domains', []))}\n"
-            f"现有子网数量: {len(info.get('subnets', []))}\n\n"
+            f"可用区数量: {len(info.get('availability_domains', []))}\n\n"
             "接下来可点击「🚀 发起抢机」；抢机前会自动检查并补齐公网子网、路由及 IPv4 全流量放行规则。",
             parse_mode="HTML",
             reply_markup=main_menu_keyboard(),
@@ -542,19 +563,20 @@ def run_bot(config_path: str) -> int:
             reply_markup=InlineKeyboardMarkup(kb),
         )
 
-    # --- Live Snipe Status ---
+    # --- Live Snipe Status (Zero-OCI-Call Local Push Cache) ---
     async def _reply_status_menu(target: Any, owner_id: int) -> None:
         accounts = store.list_accounts(owner_id)
         if not accounts:
             await target.reply_text("你还没有保存任何 OCI 账号，发送 /add_account 添加。")
             return
-        kb = [[InlineKeyboardButton("🔄 一键查询全部抢机账号", callback_data="st_all")]]
+        kb = [[InlineKeyboardButton("🔄 一键查询全部（0 次调 OCI）", callback_data="st_all")]]
         for a in accounts:
             kb.append(
                 [InlineKeyboardButton(f"🔍 {a['name']} ({a['region']})", callback_data=f"st_acc:{a['name']}")]
             )
         await target.reply_text(
-            "📊 <b>抢机状态与次数查询</b>\n选择一键查询全部在抢账号，或点击指定账号查看详情：",
+            "📊 <b>抢机状态与次数查询</b>\n"
+            "🔒 默认只读取<b>跳板机主动推送的本地缓存</b>（不从 Bot 服务器调用任何账号 OCI API）。",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(kb),
         )
@@ -564,30 +586,14 @@ def run_bot(config_path: str) -> int:
         if not accounts:
             await target.reply_text("你还没有保存任何 OCI 账号，发送 /add_account 添加。")
             return
-        await target.reply_text(f"⏳ 正在并发查询 {len(accounts)} 个账号的抢机状态...")
-
-        async def _query_one(acc: dict[str, Any]) -> dict[str, Any]:
-            name = acc["name"]
-            try:
-                return await asyncio.to_thread(mgr.get_account_snipe_status, owner_id, name)
-            except Exception as exc:
-                return {
-                    "account_name": name,
-                    "region": acc.get("region", ""),
-                    "active_runners": [],
-                    "free_instances": [],
-                    "error": str(exc),
-                }
-
-        all_res = await asyncio.gather(*(_query_one(a) for a in accounts))
-        active = [s for s in all_res if s.get("active_runners") or s.get("error")]
+        active = mgr.get_all_local_statuses(owner_id)
         if not active:
             kb = [
                 [InlineKeyboardButton("🔄 重新刷新", callback_data="st_all")],
                 [InlineKeyboardButton("🚀 发起抢机", callback_data="menu:snipe")],
             ]
             await target.reply_text(
-                f"📊 已检查全部 {len(accounts)} 个账号：当前没有正在抢机的跳板机。",
+                f"📊 本地记录中暂无正在抢机的跳板机（共 {len(accounts)} 个账号，0 次调 OCI）。",
                 reply_markup=InlineKeyboardMarkup(kb),
             )
             return
@@ -601,7 +607,8 @@ def run_bot(config_path: str) -> int:
         blocks = [_format_account_status_card(s, detailed=False) for s in active]
         header = (
             f"📊 <b>当前在抢账号汇总</b>（活跃 {len(active)} / 总账号 {len(accounts)} 个"
-            f" | 累计上报 {total_attempts} 次）\n"
+            f" | 累计 {total_attempts} 次）\n"
+            "🔒 <i>本地推送缓存 · 0 次调 OCI</i>\n"
         )
         kb = [[InlineKeyboardButton("🔄 刷新全部", callback_data="st_all")]]
         row: list[InlineKeyboardButton] = []
@@ -620,20 +627,25 @@ def run_bot(config_path: str) -> int:
         )
 
     async def _reply_account_status(target: Any, owner_id: int, acc_name: str) -> None:
-        await target.reply_text(f"⏳ 正在查询账号 <code>{_esc(acc_name)}</code> 的实时状态...", parse_mode="HTML")
         try:
-            st = await asyncio.to_thread(mgr.get_account_snipe_status, owner_id, acc_name)
+            st = mgr.get_local_account_status(owner_id, acc_name)
         except Exception as exc:
             await target.reply_text(
-                f"❌ 查询账号 <code>{_esc(acc_name)}</code> 失败:\n<pre>{_esc(exc)}</pre>",
+                f"❌ 读取账号 <code>{_esc(acc_name)}</code> 本地状态失败:\n<pre>{_esc(exc)}</pre>",
                 parse_mode="HTML",
             )
             return
         kb: list[list[InlineKeyboardButton]] = [
             [
-                InlineKeyboardButton("🔄 刷新该账号", callback_data=f"st_acc:{acc_name}"),
+                InlineKeyboardButton("🔄 刷新缓存", callback_data=f"st_acc:{acc_name}"),
                 InlineKeyboardButton("📊 查询全部", callback_data="st_all"),
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    "🔎 手动查一次 OCI（老跳板机兜底）",
+                    callback_data=f"st_oci:{acc_name}",
+                )
+            ],
         ]
         for r in st.get("active_runners") or []:
             if r.get("tracked"):
@@ -647,7 +659,33 @@ def run_bot(config_path: str) -> int:
                     ]
                 )
         await target.reply_text(
-            "📊 <b>账号抢机详情</b>\n\n" + _format_account_status_card(st, detailed=True),
+            "📊 <b>账号抢机详情</b>（🔒 本地推送缓存 · 0 次调 OCI）\n\n"
+            + _format_account_status_card(st, detailed=True),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+
+    async def _reply_account_status_live_oci(target: Any, owner_id: int, acc_name: str) -> None:
+        await target.reply_text(
+            f"⏳ 正在手动查询账号 <code>{_esc(acc_name)}</code> 的 OCI 状态/审计日志（仅此 1 个账号）...",
+            parse_mode="HTML",
+        )
+        try:
+            st = await asyncio.to_thread(mgr.get_account_snipe_status, owner_id, acc_name)
+        except Exception as exc:
+            await target.reply_text(
+                f"❌ 查询账号 <code>{_esc(acc_name)}</code> 失败:\n<pre>{_esc(exc)}</pre>",
+                parse_mode="HTML",
+            )
+            return
+        kb: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton("🔄 回到本地缓存", callback_data=f"st_acc:{acc_name}"),
+                InlineKeyboardButton("📊 查询全部", callback_data="st_all"),
+            ]
+        ]
+        await target.reply_text(
+            "🔎 <b>账号 OCI 实时查询结果</b>\n\n" + _format_account_status_card(st, detailed=True),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(kb),
         )
@@ -735,6 +773,11 @@ def run_bot(config_path: str) -> int:
         if data.startswith("st_acc:"):
             acc_name = data.split(":", 1)[1]
             await _reply_account_status(query.message, owner_id, acc_name)
+            return
+
+        if data.startswith("st_oci:"):
+            acc_name = data.split(":", 1)[1]
+            await _reply_account_status_live_oci(query.message, owner_id, acc_name)
             return
 
         if data.startswith("inst:"):
@@ -1027,8 +1070,12 @@ def run_bot(config_path: str) -> int:
     app.add_handler(CommandHandler("instances", cmd_instances))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
-    logger.info("多用户隔离 Telegram 控制 Bot 已启动（仅限私聊 + 管理员授权模式）...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    logger.info("多用户隔离 Telegram 控制 Bot 已启动（仅限私聊 + 主动推送零关联模式）...")
+    try:
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
+    finally:
+        if report_server is not None:
+            report_server.stop()
     return 0
 
 

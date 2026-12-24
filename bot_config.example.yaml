@@ -16,11 +16,20 @@ storage:
   # 多用户隔离存储目录: bot_data/users/<user_id>/accounts/<账号别名>/
   data_dir: "./bot_data"
 
+# 跳板机主动推送接收服务（实现 /status 零 OCI API 调用，彻底降低多账号同 IP 关联特征）
+report_server:
+  enabled: true
+  listen_host: "0.0.0.0"
+  listen_port: 18765
+  # 跳板机公网可访问的完整上报地址（必填，否则新跳板机不会启用主动推送）
+  # 示例: "http://<你的Bot服务器IP>:18765/report" 或 "https://report.example.com/report"
+  public_url: ""
+
 runner_defaults:
   # 注入给临时 AMD 跳板机的防风控参数
   min_interval_seconds: 75
   max_interval_seconds: 115
   heartbeat_interval_hours: 24
   runner_boot_volume_gb: 50
-  # Cloud-Init 拉取的抢机代码压缩包地址（保持 user_data 仅 ~3-4KB，远低于 OCI 32000 字节上限）
+  # Cloud-Init 拉取的抢机代码压缩包地址（保持 user_data 仅 ~4KB，远低于 OCI 32000 字节上限）
   code_archive_url: "https://github.com/yueyingzxq/oci-autolaunch/archive/refs/heads/main.tar.gz"

@@ -117,6 +117,7 @@ class AccountStore:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.users_dir = self.data_dir / "users"
         self.users_file = self.data_dir / "users.json"
+        self.tokens_file = self.data_dir / "report_tokens.json"
         self.users_dir.mkdir(parents=True, exist_ok=True)
         _chmod_safe(self.data_dir, 0o700)
         _chmod_safe(self.users_dir, 0o700)
@@ -284,8 +285,111 @@ class AccountStore:
         acc_dir = self._account_dir(owner_id, name)
         if not acc_dir.exists():
             return False
+        self.revoke_runner_tokens(owner_id, name)
         shutil.rmtree(acc_dir)
         return True
+
+    # --- Push report token registry (SHA-256 hashed) & local live status ---
+    def _load_tokens(self) -> dict[str, dict[str, Any]]:
+        if not self.tokens_file.is_file():
+            return {}
+        try:
+            data = json.loads(self.tokens_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def register_report_token(
+        self,
+        token: str,
+        owner_id: int | str,
+        account_name: str,
+        runner_name: str,
+        instance_id: str = "",
+    ) -> None:
+        uid = validate_owner_id(owner_id)
+        safe_acc = validate_account_name(account_name)
+        tokens = self._load_tokens()
+        tokens[self._hash_token(token)] = {
+            "owner_id": uid,
+            "account_name": safe_acc,
+            "runner_name": runner_name,
+            "instance_id": instance_id,
+            "created_at": _utc_now_iso(),
+        }
+        _atomic_write_json(self.tokens_file, tokens)
+        _chmod_safe(self.tokens_file, 0o600)
+
+    def resolve_report_token(self, token: str) -> dict[str, Any] | None:
+        if not token:
+            return None
+        return self._load_tokens().get(self._hash_token(token))
+
+    def revoke_runner_tokens(
+        self,
+        owner_id: int | str,
+        account_name: str,
+        instance_id: str = "",
+        runner_name: str = "",
+    ) -> int:
+        uid = validate_owner_id(owner_id)
+        safe_acc = validate_account_name(account_name)
+        tokens = self._load_tokens()
+        kept: dict[str, dict[str, Any]] = {}
+        removed = 0
+        for th, rec in tokens.items():
+            same_acc = rec.get("owner_id") == uid and rec.get("account_name") == safe_acc
+            match_runner = (
+                (not instance_id and not runner_name)
+                or (instance_id and rec.get("instance_id") == instance_id)
+                or (runner_name and rec.get("runner_name") == runner_name)
+            )
+            if same_acc and match_runner:
+                removed += 1
+            else:
+                kept[th] = rec
+        if removed:
+            _atomic_write_json(self.tokens_file, kept)
+            _chmod_safe(self.tokens_file, 0o600)
+        return removed
+
+    def save_live_status(
+        self,
+        owner_id: int | str,
+        account_name: str,
+        runner_key: str,
+        payload: dict[str, Any],
+    ) -> None:
+        acc_dir = self._account_dir(owner_id, account_name)
+        status_path = acc_dir / "live_status.json"
+        data: dict[str, Any] = {}
+        if status_path.is_file():
+            try:
+                loaded = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[str(runner_key)] = payload
+        _atomic_write_json(status_path, data)
+        _chmod_safe(status_path, 0o600)
+
+    def get_live_statuses(
+        self, owner_id: int | str, account_name: str
+    ) -> dict[str, dict[str, Any]]:
+        acc_dir = self._account_dir(owner_id, account_name)
+        status_path = acc_dir / "live_status.json"
+        if not status_path.is_file():
+            return {}
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            return loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            return {}
 
     # --- Runner tracking ---
     def add_runner(
@@ -338,4 +442,5 @@ class AccountStore:
                 updated = True
         if updated:
             _atomic_write_json(runners_path, runners)
+            self.revoke_runner_tokens(owner_id, account_name, instance_id=instance_id)
         return updated

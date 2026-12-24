@@ -32,6 +32,7 @@ from src.config import (  # noqa: E402
     AppConfig,
     InstanceConfig,
     RateLimitConfig,
+    ReportConfig,
     RuntimeConfig,
     TelegramConfig,
     validate_config,
@@ -610,6 +611,7 @@ class TestRunnerManager(unittest.TestCase):
             {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"},
             self._make_oci_mod_with_age(1),
         )
+        fake_client.list_availability_domains.return_value = ["Uglf:AP-TOKYO-1-AD-1"]
         fake_client.discover_resources.return_value = {
             "region": "ap-tokyo-1",
             "availability_domains": ["Uglf:AP-TOKYO-1-AD-1"],
@@ -657,6 +659,7 @@ class TestRunnerManager(unittest.TestCase):
             {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"},
             self._make_oci_mod_with_age(2),
         )
+        fake_client.list_availability_domains.return_value = ["AD-1"]
         fake_client.discover_resources.return_value = {
             "region": "ap-tokyo-1",
             "availability_domains": ["AD-1"],
@@ -697,6 +700,7 @@ class TestRunnerManager(unittest.TestCase):
             f"fingerprint={fp}\ntenancy=ocid1.tenancy..t\nregion=ap-tokyo-1\n"
         )
         fake_client = MagicMock()
+        fake_client.list_availability_domains.return_value = ["AD-1"]
         fake_client.discover_resources.return_value = {
             "region": "ap-tokyo-1",
             "availability_domains": ["AD-1"],
@@ -792,6 +796,7 @@ class TestRunnerManager(unittest.TestCase):
             self._make_oci_mod_with_age(1),
         )
         fake_client.get_network_context.return_value = (net, _make_fake_models())
+        fake_client.list_availability_domains.return_value = ["Uglf:AP-TOKYO-1-AD-1"]
         fake_client.discover_resources.return_value = {
             "region": "ap-tokyo-1",
             "availability_domains": ["Uglf:AP-TOKYO-1-AD-1"],
@@ -873,6 +878,7 @@ class TestSnipeStatusTracking(unittest.TestCase):
                     state_dir=str(Path(tmp) / "state"),
                     log_file=str(Path(tmp) / "logs" / "launcher.log"),
                 ),
+                report=ReportConfig(enable_oci_tags=True, report_every_attempts=2),
             )
             # Pre-seed stats.json with 10 previous attempts to verify resume
             state_dir = Path(tmp) / "state"
@@ -1125,6 +1131,136 @@ class TestOciAuditFallback(unittest.TestCase):
             self.assertEqual(st2["active_runners"][0]["telemetry_source"], "tags")
             self.assertEqual(st2["active_runners"][0]["total_attempts"], 99)
             audit_client.list_events.assert_not_called()
+
+
+class TestPushReportZeroOciCorrelation(unittest.TestCase):
+    def test_webhook_push_zero_oci_calls_and_token_revocation(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        from src.report_server import StatusReportServer
+
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg_text = f"[DEFAULT]\nuser=u1\nfingerprint={fp}\ntenancy=t1\nregion=ap-tokyo-1\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg_text, pem)
+            store.add_runner(
+                1001,
+                "tokyo1",
+                {
+                    "instance_id": "ocid1.inst..push1",
+                    "display_name": "oci-runner-tokyo1-push",
+                    "shape": "VM.Standard.E4.Flex",
+                    "preset_key": "arm_amd_default",
+                    "push_enabled": True,
+                },
+            )
+            token = "test_secret_token_123456"
+            store.register_report_token(
+                token=token,
+                owner_id=1001,
+                account_name="tokyo1",
+                runner_name="oci-runner-tokyo1-push",
+                instance_id="ocid1.inst..push1",
+            )
+
+            srv = StatusReportServer(store=store, host="127.0.0.1", port=0)
+            srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.actual_port}"
+                # 1. /health returns 200
+                with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # 2. Unauthorized POST /report returns 401
+                bad_req = urllib.request.Request(
+                    f"{base}/report",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer wrong"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+
+                # 3. LauncherService pushes live status to webhook and NEVER writes OCI tags
+                cfg = AppConfig(
+                    account_label="tokyo1",
+                    instance=InstanceConfig(
+                        display_name="oci-arm-free",
+                        compartment_id="ocid1.tenancy..t",
+                        availability_domains=["AD-1"],
+                        subnet_id="ocid1.subnet..s",
+                        image_id="ocid1.image..i",
+                        shape=ARM_SHAPE,
+                        ocpus=4,
+                        memory_in_gbs=24,
+                        boot_volume_size_in_gbs=150,
+                        ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                    ),
+                    rate_limit=RateLimitConfig(heartbeat_interval_hours=0),
+                    telegram=TelegramConfig(enabled=True, bot_token="tok", chat_id="1001"),
+                    runtime=RuntimeConfig(
+                        state_dir=str(Path(tmp) / "runner_state"),
+                        log_file=str(Path(tmp) / "runner_logs" / "launcher.log"),
+                    ),
+                    report=ReportConfig(
+                        webhook_url=f"{base}/report",
+                        token=token,
+                        runner_name="oci-runner-tokyo1-push",
+                        enable_oci_tags=False,
+                        report_every_attempts=1,
+                    ),
+                )
+                oci_client = MagicMock()
+                oci_client.preflight_check.return_value = (["AD-1"], [])
+                oci_client.find_existing_instance.return_value = None
+                oci_client.launch_instance.return_value = {
+                    "id": "ocid1.instance..arm_new",
+                    "display_name": "oci-arm-free",
+                    "availability_domain": "AD-1",
+                    "shape": ARM_SHAPE,
+                    "lifecycle_state": "PROVISIONING",
+                }
+                oci_client.wait_and_get_instance_ips.return_value = {
+                    "lifecycle_state": "RUNNING",
+                    "public_ip": "1.2.3.4",
+                    "private_ip": "10.0.0.2",
+                }
+                svc = LauncherService(
+                    cfg=cfg, oci_client=oci_client, notifier=MagicMock(), sleep_fn=lambda _: None
+                )
+                self.assertEqual(svc.run(), EXIT_SUCCESS)
+                oci_client.update_instance_tags.assert_not_called()
+
+                # 4. Local status query returns full stats with ZERO OCI client instantiations
+                client_factory = MagicMock()
+                mgr = RunnerManager(store, PROJECT_ROOT, client_factory=client_factory)
+                st_all = mgr.get_all_local_statuses(1001)
+                self.assertEqual(len(st_all), 1)
+                r = st_all[0]["active_runners"][0]
+                self.assertTrue(r["has_telemetry"])
+                self.assertEqual(r["telemetry_source"], "push")
+                self.assertEqual(r["snipe_status"], "COMPLETED")
+                self.assertEqual(r["total_attempts"], 1)
+                self.assertEqual(st_all[0]["free_instances"][0]["public_ip"], "1.2.3.4")
+                client_factory.assert_not_called()
+
+                # 5. Revoking runner revokes its token immediately (401)
+                store.mark_runner_terminated(1001, "tokyo1", "ocid1.inst..push1")
+                revoked_req = urllib.request.Request(
+                    f"{base}/report",
+                    data=b'{"status":"RUNNING"}',
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(revoked_req, timeout=5)
+                self.assertEqual(ctx2.exception.code, 401)
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":

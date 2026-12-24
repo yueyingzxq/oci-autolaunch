@@ -10,6 +10,7 @@ import signal
 import tempfile
 import threading
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -137,7 +138,7 @@ class LauncherService:
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
         rng_fn: Callable[[float, float], float] | None = None,
-        report_tags_every: int = 5,
+        report_tags_every: int | None = None,
     ) -> None:
         self.cfg = cfg
         self.oci_client = oci_client
@@ -145,7 +146,10 @@ class LauncherService:
         self._custom_sleep = sleep_fn
         self._clock = clock_fn or time.monotonic
         self._rng = rng_fn or random.uniform
-        self._report_tags_every = max(1, int(report_tags_every))
+        default_every = getattr(cfg.report, "report_every_attempts", 5) if hasattr(cfg, "report") else 5
+        self._report_tags_every = max(
+            1, int(report_tags_every if report_tags_every is not None else default_every)
+        )
         self._stop_event = threading.Event()
         self.state_dir = Path(cfg.runtime.state_dir)
         self.lock_path = self.state_dir / "launcher.lock"
@@ -267,6 +271,27 @@ class LauncherService:
             "last_status": str(raw.get("last_status") or "启动中"),
         }
 
+    def _push_webhook_status(self, payload: dict[str, Any]) -> bool:
+        rep = getattr(self.cfg, "report", None)
+        if not rep or not rep.webhook_url or not rep.token:
+            return False
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            rep.webhook_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {rep.token}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return 200 <= getattr(resp, "status", 200) < 300
+        except Exception as exc:
+            logger.warning("推送抢机状态到 Bot 失败（不影响抢机）: %s", exc)
+            return False
+
     def _report_status_tags(
         self,
         stats: dict[str, Any],
@@ -276,15 +301,40 @@ class LauncherService:
         done_count: int,
         total_targets: int,
         last_status: str,
+        created_instances: list[dict[str, Any]] | None = None,
     ) -> None:
         updated_at = _utc_now_iso()
         stats["last_status"] = last_status
         stats["updated_at"] = updated_at
         stats["status"] = status
+        if created_instances is not None:
+            stats["created_instances"] = created_instances
         try:
             _atomic_write_json(self.stats_path, stats)
         except Exception as exc:
             logger.warning("写入 stats.json 失败: %s", exc)
+
+        rep = getattr(self.cfg, "report", None)
+        if rep and rep.webhook_url and rep.token:
+            payload = {
+                "runner_name": rep.runner_name,
+                "account_label": self.cfg.account_label,
+                "status": status,
+                "current_target": target_name,
+                "total_attempts": stats["total_attempts"],
+                "target_attempts": target_attempts,
+                "rate_limit_hits": stats["total_429"],
+                "done_progress": f"{done_count}/{total_targets}",
+                "last_status": last_status[:200],
+                "started_at": stats["started_at_iso"],
+                "updated_at": updated_at,
+                "created_instances": list(stats.get("created_instances") or []),
+            }
+            self._push_webhook_status(payload)
+
+        # Only touch OCI freeform_tags when explicitly enabled
+        if not (rep and rep.enable_oci_tags):
+            return
 
         get_self = getattr(self.oci_client, "get_self_instance_id", None)
         update_tags = getattr(self.oci_client, "update_instance_tags", None)
@@ -732,6 +782,15 @@ class LauncherService:
                         target_index=1,
                         total_targets=1,
                     )
+                    summary_list = [
+                        {
+                            "id": merged_for_disk.get("id", ""),
+                            "display_name": merged_for_disk.get("display_name", ""),
+                            "shape": merged_for_disk.get("shape", ""),
+                            "public_ip": merged_for_disk.get("public_ip", ""),
+                            "lifecycle_state": merged_for_disk.get("lifecycle_state", ""),
+                        }
+                    ]
                     self._report_status_tags(
                         stats,
                         status="COMPLETED",
@@ -740,6 +799,7 @@ class LauncherService:
                         done_count=1,
                         total_targets=1,
                         last_status="created",
+                        created_instances=summary_list,
                     )
                     self._maybe_send_private_key(target, merged_for_notify)
                     logger.info(
@@ -771,6 +831,16 @@ class LauncherService:
                     target_index=idx,
                     total_targets=len(targets),
                 )
+                summary_list = [
+                    {
+                        "id": (item.get("instance") or {}).get("id", ""),
+                        "display_name": (item.get("instance") or {}).get("display_name", ""),
+                        "shape": (item.get("instance") or {}).get("shape", ""),
+                        "public_ip": (item.get("instance") or {}).get("public_ip", ""),
+                        "lifecycle_state": (item.get("instance") or {}).get("lifecycle_state", ""),
+                    }
+                    for item in completed_targets.values()
+                ]
                 self._report_status_tags(
                     stats,
                     status="COMPLETED" if all_done else "RUNNING",
@@ -779,6 +849,7 @@ class LauncherService:
                     done_count=len(completed_targets),
                     total_targets=len(targets),
                     last_status="created",
+                    created_instances=summary_list,
                 )
                 self._maybe_send_private_key(target, merged_for_notify)
                 if not all_done:

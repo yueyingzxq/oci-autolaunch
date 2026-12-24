@@ -71,6 +71,15 @@ class RuntimeConfig:
 
 
 @dataclass
+class ReportConfig:
+    webhook_url: str = ""
+    token: str = ""
+    runner_name: str = ""
+    enable_oci_tags: bool = False
+    report_every_attempts: int = 5
+
+
+@dataclass
 class AppConfig:
     oci: OciConfig = field(default_factory=OciConfig)
     instance: InstanceConfig = field(default_factory=InstanceConfig)
@@ -80,6 +89,7 @@ class AppConfig:
     rate_limit: RateLimitConfig = field(default_factory=RateLimitConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    report: ReportConfig = field(default_factory=ReportConfig)
     config_path: str = ""
 
     def effective_targets(self) -> list[InstanceConfig]:
@@ -171,6 +181,7 @@ def load_config(path: str) -> AppConfig:
     rl_raw = _section(raw, "rate_limit")
     tg_raw = _section(raw, "telegram")
     rt_raw = _section(raw, "runtime")
+    rep_raw = _section(raw, "report")
 
     oci_cfg = OciConfig(
         config_file=_expand_path(str(oci_raw.get("config_file", "~/.oci/config"))),
@@ -226,6 +237,14 @@ def load_config(path: str) -> AppConfig:
         stop_if_instance_exists=bool(rt_raw.get("stop_if_instance_exists", True)),
     )
 
+    rep_cfg = ReportConfig(
+        webhook_url=str(rep_raw.get("webhook_url", "")).strip(),
+        token=str(rep_raw.get("token", "")).strip(),
+        runner_name=str(rep_raw.get("runner_name", "")).strip(),
+        enable_oci_tags=bool(rep_raw.get("enable_oci_tags", False)),
+        report_every_attempts=max(1, int(rep_raw.get("report_every_attempts", 5))),
+    )
+
     return AppConfig(
         oci=oci_cfg,
         instance=inst_cfg,
@@ -235,6 +254,7 @@ def load_config(path: str) -> AppConfig:
         rate_limit=rl_cfg,
         telegram=tg_cfg,
         runtime=rt_cfg,
+        report=rep_cfg,
         config_path=str(cfg_path),
     )
 
