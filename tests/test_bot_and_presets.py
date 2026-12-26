@@ -1240,8 +1240,8 @@ class TestOciAuditFallback(unittest.TestCase):
         fake_client = MagicMock()
         fake_client.get_raw_config_and_oci.return_value = ({"tenancy": "t1"}, oci_mod)
 
-        # Fake monotonic clock: starts at 0, jumps past deadline after page 1
-        ticks = iter([0.0, 0.1, 20.0, 20.0])
+        # Fake monotonic clock: 0.0 (deadline=15), 0.1 (outer loop), 0.2 (inner loop before p1), then 20.0 (after p1)
+        ticks = iter([0.0, 0.1, 0.2, 20.0])
         with patch("src.oci_audit.time.monotonic", side_effect=lambda: next(ticks, 20.0)):
             res = query_audit_launch_stats(
                 fake_client, "t1", start_time=start, now_utc=now, timeout_seconds=15.0
