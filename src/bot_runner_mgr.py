@@ -438,7 +438,7 @@ class RunnerManager:
                         "preset_key": r.get("preset_key", ""),
                         "tracked": True,
                         "has_telemetry": True,
-                        "telemetry_source": "push",
+                        "telemetry_source": str(push.get("source") or "push"),
                         "snipe_status": push.get("status", "RUNNING"),
                         "current_target": push.get("current_target") or ", ".join(r.get("targets") or []),
                         "total_attempts": int(push.get("total_attempts", 0) or 0),
@@ -446,6 +446,7 @@ class RunnerManager:
                         "rate_limit_hits": int(push.get("rate_limit_hits", 0) or 0),
                         "done_progress": str(push.get("done_progress", "") or ""),
                         "last_status": str(push.get("last_status", "") or ""),
+                        "audit_window_note": str(push.get("audit_window_note", "") or ""),
                         "uptime_seconds": uptime_seconds,
                         "stale_minutes": stale_minutes,
                     }
@@ -604,6 +605,45 @@ class RunnerManager:
             if inst.get("shape") in FREE_SHAPES and str(inst.get("id", "")) not in seen_runner_ids
         ]
 
+        # Persist manual OCI sync telemetry into local live_status.json so /status stays cached
+        sync_now = (now_utc or datetime.now(timezone.utc)).isoformat()
+        created_summary = [
+            {
+                "id": str(fi.get("id", "")),
+                "display_name": str(fi.get("display_name", "")),
+                "shape": str(fi.get("shape", "")),
+                "public_ip": "",
+                "lifecycle_state": str(fi.get("lifecycle_state", "")),
+            }
+            for fi in free_instances
+        ]
+        for ar in active_runners:
+            if ar.get("tracked") and ar.get("has_telemetry"):
+                src = ar.get("telemetry_source", "tags")
+                cached_source = "audit_cached" if src == "audit" else "tags_cached"
+                self.store.save_live_status(
+                    owner_id,
+                    account_name,
+                    ar["instance_id"],
+                    {
+                        "runner_name": ar["display_name"],
+                        "instance_id": ar["instance_id"],
+                        "source": cached_source,
+                        "status": ar.get("snipe_status", "RUNNING"),
+                        "current_target": ar.get("current_target", ""),
+                        "total_attempts": int(ar.get("total_attempts", 0) or 0),
+                        "target_attempts": int(ar.get("target_attempts", 0) or 0),
+                        "rate_limit_hits": int(ar.get("rate_limit_hits", 0) or 0),
+                        "done_progress": ar.get("done_progress", ""),
+                        "last_status": ar.get("last_status", ""),
+                        "started_at": ar.get("started_at", ""),
+                        "updated_at": ar.get("updated_at", ""),
+                        "received_at": sync_now,
+                        "audit_window_note": ar.get("audit_window_note", ""),
+                        "created_instances": created_summary,
+                    },
+                )
+
         return {
             "account_name": account_name,
             "region": acc.get("region", ""),
@@ -611,6 +651,38 @@ class RunnerManager:
             "free_instances": free_instances,
             "error": "",
         }
+
+    def sync_legacy_runners_oci(
+        self,
+        owner_id: int | str,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Explicit manual sync ONLY for accounts with legacy (non-push) active runners."""
+        results: list[dict[str, Any]] = []
+        for acc in self.store.list_accounts(owner_id):
+            acc_name = acc["name"]
+            legacy = [
+                r
+                for r in self.store.list_runners(owner_id, acc_name)
+                if r.get("status") != "TERMINATED" and not r.get("push_enabled")
+            ]
+            if not legacy:
+                continue
+            try:
+                results.append(
+                    self.get_account_snipe_status(owner_id, acc_name, now_utc=now_utc)
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "account_name": acc_name,
+                        "region": acc.get("region", ""),
+                        "active_runners": [],
+                        "free_instances": [],
+                        "error": str(exc),
+                    }
+                )
+        return results
 
     def get_all_sniping_statuses(
         self,

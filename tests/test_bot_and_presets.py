@@ -1132,6 +1132,95 @@ class TestOciAuditFallback(unittest.TestCase):
             self.assertEqual(st2["active_runners"][0]["total_attempts"], 99)
             audit_client.list_events.assert_not_called()
 
+    def test_chunks_48h_audit_window_uses_next_page_and_caches_locally(self) -> None:
+        from src.oci_audit import query_audit_launch_stats
+
+        now = datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc)
+        start = now - timedelta(hours=40)
+
+        # Simulate 2 chunks: chunk1 (first 24h) has 2 pages via resp.next_page; chunk2 (next 16h) has 1 page
+        c1_p1 = SimpleNamespace(
+            data=[
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(hours=1), "", "500", "Out of host capacity."),
+            ],
+            next_page="tok_p2",
+            headers={},
+        )
+        c1_p2 = SimpleNamespace(
+            data=[
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(hours=12), "", "429", "TooManyRequests"),
+            ],
+            next_page=None,
+            headers={},
+        )
+        c2_p1 = SimpleNamespace(
+            data=[
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(minutes=10), "", "500", "Out of host capacity."),
+            ],
+            next_page=None,
+            headers={},
+        )
+        audit_client = MagicMock()
+        audit_client.list_events.side_effect = [c1_p1, c1_p2, c2_p1]
+        oci_mod = SimpleNamespace(audit=SimpleNamespace(AuditClient=lambda cfg: audit_client))
+        fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = ({"tenancy": "t1"}, oci_mod)
+
+        res = query_audit_launch_stats(
+            fake_client, "t1", start_time=start, now_utc=now, default_target="arm_amd_default"
+        )
+        self.assertEqual(res["total_attempts"], 3)
+        self.assertEqual(res["rate_limit_hits"], 1)
+        self.assertEqual(audit_client.list_events.call_count, 3)
+        # Ensure microseconds stripped on every call
+        for call in audit_client.list_events.call_args_list:
+            self.assertEqual(call.kwargs["start_time"].microsecond, 0)
+            self.assertEqual(call.kwargs["end_time"].microsecond, 0)
+
+        # Verify sync_legacy_runners_oci writes live_status.json and local queries read it with 0 OCI calls
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg = f"[DEFAULT]\nuser=u1\nfingerprint={fp}\ntenancy=t1\nregion=ap-tokyo-1\n"
+        audit_client.list_events.side_effect = [c1_p1, c1_p2, c2_p1]
+        fake_client.list_active_instances.return_value = [
+            {
+                "id": "ocid1.inst..old1",
+                "display_name": "oci-runner-old1",
+                "shape": "VM.Standard.E4.Flex",
+                "lifecycle_state": "RUNNING",
+                "time_created": start.isoformat(),
+                "freeform_tags": {},
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg, pem)
+            store.add_runner(
+                1001,
+                "tokyo1",
+                {
+                    "instance_id": "ocid1.inst..old1",
+                    "display_name": "oci-runner-old1",
+                    "preset_key": "arm_amd_default",
+                    "push_enabled": False,
+                },
+            )
+            factory = MagicMock(return_value=fake_client)
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=factory)
+
+            synced = mgr.sync_legacy_runners_oci(1001, now_utc=now)
+            self.assertEqual(len(synced), 1)
+            self.assertEqual(synced[0]["active_runners"][0]["total_attempts"], 3)
+
+            # Now local status MUST return cached count with ZERO additional OCI calls
+            factory.reset_mock()
+            local = mgr.get_all_local_statuses(1001, now_utc=now)
+            factory.assert_not_called()
+            lr = local[0]["active_runners"][0]
+            self.assertTrue(lr["has_telemetry"])
+            self.assertEqual(lr["telemetry_source"], "audit_cached")
+            self.assertEqual(lr["total_attempts"], 3)
+            self.assertEqual(lr["rate_limit_hits"], 1)
+
 
 class TestPushReportZeroOciCorrelation(unittest.TestCase):
     def test_webhook_push_zero_oci_calls_and_token_revocation(self) -> None:

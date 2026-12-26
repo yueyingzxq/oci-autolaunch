@@ -72,6 +72,10 @@ def _format_snipe_status_label(runner: dict[str, Any]) -> str:
     src = runner.get("telemetry_source", "")
     if src == "audit":
         label += "（审计日志）"
+    elif src == "audit_cached":
+        label += "（上次手动同步缓存）"
+    elif src == "tags_cached":
+        label += "（标签同步缓存）"
     elif src == "push":
         label += "（主动推送）"
     return label
@@ -80,8 +84,9 @@ def _format_snipe_status_label(runner: dict[str, Any]) -> str:
 def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
     label = _format_snipe_status_label(runner)
     src = runner.get("telemetry_source", "")
-    is_audit = src == "audit"
+    is_audit = src in ("audit", "audit_cached")
     is_push = src == "push"
+    is_cached_sync = src in ("audit_cached", "tags_cached")
     lines = [
         f"• 跳板机: <code>{_esc(runner.get('display_name'))}</code> ({_esc(runner.get('lifecycle_state'))})",
         f"  状态: {label}",
@@ -111,12 +116,24 @@ def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
         if uptime is not None:
             time_parts.append(f"已运行 {format_duration(uptime)}")
         if stale is not None:
-            stale_label = "最近请求" if is_audit else ("收到推送" if is_push else "上报于")
+            if is_cached_sync:
+                stale_label = "同步于"
+            elif is_audit:
+                stale_label = "最近请求"
+            elif is_push:
+                stale_label = "收到推送"
+            else:
+                stale_label = "上报于"
             time_parts.append(f"{stale_label} {int(stale)} 分钟前")
         if time_parts:
             lines.append("  " + " | ".join(time_parts))
         stale_threshold = 25 if is_audit else 20
-        if stale is not None and stale > stale_threshold and runner.get("snipe_status") == "RUNNING":
+        if (
+            not is_cached_sync
+            and stale is not None
+            and stale > stale_threshold
+            and runner.get("snipe_status") == "RUNNING"
+        ):
             lines.append("  ⚠️ <i>超过阈值未见新推送/活动，可能正在长退避或进程异常</i>")
         if detailed and runner.get("last_status"):
             lines.append(f"  最近结果: <code>{_esc(runner['last_status'])}</code>")
@@ -128,7 +145,9 @@ def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
         uptime = runner.get("uptime_seconds")
         if uptime is not None:
             lines.append(f"  已运行 {format_duration(uptime)}")
-        if detailed and src == "legacy":
+        if detailed and runner.get("audit_error"):
+            lines.append(f"  ⚠️ 审计查询报错: <code>{_esc(str(runner['audit_error'])[:200])}</code>")
+        elif detailed and src == "legacy":
             lines.append("  提示: 老跳板机无主动推送，可点击「手动查一次 OCI」查看审计统计。")
     return "\n".join(lines)
 
@@ -574,9 +593,16 @@ def run_bot(config_path: str) -> int:
             kb.append(
                 [InlineKeyboardButton(f"🔍 {a['name']} ({a['region']})", callback_data=f"st_acc:{a['name']}")]
             )
+        tip = ""
+        if not report_public_url:
+            tip = (
+                "\n\n⚠️ <i>当前未配置 <code>report_server.public_url</code>，"
+                "新拉起的跳板机也不会启用主动推送。请在 bot_config.yaml 补齐后重启 oci-bot。</i>"
+            )
         await target.reply_text(
             "📊 <b>抢机状态与次数查询</b>\n"
-            "🔒 默认只读取<b>跳板机主动推送的本地缓存</b>（不从 Bot 服务器调用任何账号 OCI API）。",
+            "🔒 默认只读取<b>跳板机主动推送的本地缓存</b>（不从 Bot 服务器调用任何账号 OCI API）。"
+            f"{tip}",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(kb),
         )
@@ -610,7 +636,21 @@ def run_bot(config_path: str) -> int:
             f" | 累计 {total_attempts} 次）\n"
             "🔒 <i>本地推送缓存 · 0 次调 OCI</i>\n"
         )
+        has_legacy = any(
+            r.get("telemetry_source") in ("legacy", "audit_cached", "tags_cached")
+            for s in active
+            for r in (s.get("active_runners") or [])
+        )
         kb = [[InlineKeyboardButton("🔄 刷新全部", callback_data="st_all")]]
+        if has_legacy:
+            kb.append(
+                [
+                    InlineKeyboardButton(
+                        "🔎 同步老跳板机 OCI 次数（写入本地缓存）",
+                        callback_data="st_sync_legacy",
+                    )
+                ]
+            )
         row: list[InlineKeyboardButton] = []
         for s in active:
             acc = s["account_name"]
@@ -767,6 +807,23 @@ def run_bot(config_path: str) -> int:
         await query.answer()
 
         if data == "st_all":
+            await _reply_all_statuses(query.message, owner_id)
+            return
+
+        if data == "st_sync_legacy":
+            await query.message.reply_text(
+                "⏳ 正在手动同步老跳板机的 OCI 审计日志次数并写入本地缓存..."
+            )
+            synced = await asyncio.to_thread(mgr.sync_legacy_runners_oci, owner_id)
+            sync_errs = [s for s in synced if s.get("error")]
+            if sync_errs:
+                err_lines = "\n".join(
+                    f"• {_esc(s['account_name'])}: <code>{_esc(str(s['error'])[:120])}</code>"
+                    for s in sync_errs
+                )
+                await query.message.reply_text(
+                    f"⚠️ 部分老跳板机同步失败:\n{err_lines}", parse_mode="HTML"
+                )
             await _reply_all_statuses(query.message, owner_id)
             return
 
