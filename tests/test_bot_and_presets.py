@@ -1138,24 +1138,24 @@ class TestOciAuditFallback(unittest.TestCase):
         now = datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc)
         start = now - timedelta(hours=40)
 
-        # Simulate 2 chunks: chunk1 (first 24h) has 2 pages via resp.next_page; chunk2 (next 16h) has 1 page
+        # Simulate 2 chunks (newest-first): chunk1 (last 24h) has 2 pages via resp.next_page; chunk2 (older 16h) has 1 page
         c1_p1 = SimpleNamespace(
             data=[
-                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(hours=1), "", "500", "Out of host capacity."),
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(minutes=10), "", "500", "Out of host capacity."),
             ],
             next_page="tok_p2",
             headers={},
         )
         c1_p2 = SimpleNamespace(
             data=[
-                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(hours=12), "", "429", "TooManyRequests"),
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(hours=12), "", "429", "TooManyRequests"),
             ],
             next_page=None,
             headers={},
         )
         c2_p1 = SimpleNamespace(
             data=[
-                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(minutes=10), "", "500", "Out of host capacity."),
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", start + timedelta(hours=1), "", "500", "Out of host capacity."),
             ],
             next_page=None,
             headers={},
@@ -1220,6 +1220,36 @@ class TestOciAuditFallback(unittest.TestCase):
             self.assertEqual(lr["telemetry_source"], "audit_cached")
             self.assertEqual(lr["total_attempts"], 3)
             self.assertEqual(lr["rate_limit_hits"], 1)
+
+    def test_timeout_budget_stops_pagination_and_returns_partial_stats(self) -> None:
+        from src.oci_audit import query_audit_launch_stats
+
+        now = datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc)
+        start = now - timedelta(hours=40)
+
+        p1 = SimpleNamespace(
+            data=[
+                self._ev("com.oraclecloud.computeApi.LaunchInstance.begin", now - timedelta(minutes=5), "", "500", "Out of host capacity."),
+            ],
+            next_page="infinite_next",
+            headers={},
+        )
+        audit_client = MagicMock()
+        audit_client.list_events.return_value = p1
+        oci_mod = SimpleNamespace(audit=SimpleNamespace(AuditClient=lambda cfg: audit_client))
+        fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = ({"tenancy": "t1"}, oci_mod)
+
+        # Fake monotonic clock: starts at 0, jumps past deadline after page 1
+        ticks = iter([0.0, 0.1, 20.0, 20.0])
+        with patch("src.oci_audit.time.monotonic", side_effect=lambda: next(ticks, 20.0)):
+            res = query_audit_launch_stats(
+                fake_client, "t1", start_time=start, now_utc=now, timeout_seconds=15.0
+            )
+        self.assertTrue(res["has_telemetry"])
+        self.assertEqual(res["total_attempts"], 1)
+        self.assertIn("限时15s", res["audit_window_note"])
+        self.assertEqual(audit_client.list_events.call_count, 1)
 
 
 class TestPushReportZeroOciCorrelation(unittest.TestCase):

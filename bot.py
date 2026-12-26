@@ -707,11 +707,20 @@ def run_bot(config_path: str) -> int:
 
     async def _reply_account_status_live_oci(target: Any, owner_id: int, acc_name: str) -> None:
         await target.reply_text(
-            f"⏳ 正在手动查询账号 <code>{_esc(acc_name)}</code> 的 OCI 状态/审计日志（仅此 1 个账号）...",
+            f"⏳ 正在手动查询账号 <code>{_esc(acc_name)}</code> 的 OCI 状态/审计日志（限时 25s）...",
             parse_mode="HTML",
         )
         try:
-            st = await asyncio.to_thread(mgr.get_account_snipe_status, owner_id, acc_name)
+            st = await asyncio.wait_for(
+                asyncio.to_thread(mgr.get_account_snipe_status, owner_id, acc_name),
+                timeout=25,
+            )
+        except asyncio.TimeoutError:
+            await target.reply_text(
+                f"⏱️ 查询账号 <code>{_esc(acc_name)}</code> 超时（OCI 审计日志返回过慢），请稍后重试。",
+                parse_mode="HTML",
+            )
+            return
         except Exception as exc:
             await target.reply_text(
                 f"❌ 查询账号 <code>{_esc(acc_name)}</code> 失败:\n<pre>{_esc(exc)}</pre>",
@@ -812,17 +821,46 @@ def run_bot(config_path: str) -> int:
 
         if data == "st_sync_legacy":
             await query.message.reply_text(
-                "⏳ 正在手动同步老跳板机的 OCI 审计日志次数并写入本地缓存..."
+                "⏳ 正在并发同步老跳板机的 OCI 审计日志次数并写入本地缓存（限时 25s）..."
             )
-            synced = await asyncio.to_thread(mgr.sync_legacy_runners_oci, owner_id)
-            sync_errs = [s for s in synced if s.get("error")]
-            if sync_errs:
-                err_lines = "\n".join(
-                    f"• {_esc(s['account_name'])}: <code>{_esc(str(s['error'])[:120])}</code>"
-                    for s in sync_errs
+            try:
+                legacy_accounts = [
+                    acc["name"]
+                    for acc in store.list_accounts(owner_id)
+                    if any(
+                        r.get("status") != "TERMINATED" and not r.get("push_enabled")
+                        for r in store.list_runners(owner_id, acc["name"])
+                    )
+                ]
+
+                async def _sync_one(acc_name: str) -> dict[str, Any]:
+                    try:
+                        return await asyncio.wait_for(
+                            asyncio.to_thread(mgr.get_account_snipe_status, owner_id, acc_name),
+                            timeout=25,
+                        )
+                    except asyncio.TimeoutError:
+                        return {"account_name": acc_name, "error": "查询超时（>25s）"}
+                    except Exception as exc:
+                        return {"account_name": acc_name, "error": str(exc)}
+
+                synced = (
+                    await asyncio.gather(*(_sync_one(n) for n in legacy_accounts))
+                    if legacy_accounts
+                    else []
                 )
+                sync_errs = [s for s in synced if s.get("error")]
+                if sync_errs:
+                    err_lines = "\n".join(
+                        f"• {_esc(s['account_name'])}: <code>{_esc(str(s['error'])[:120])}</code>"
+                        for s in sync_errs
+                    )
+                    await query.message.reply_text(
+                        f"⚠️ 部分老跳板机同步失败:\n{err_lines}", parse_mode="HTML"
+                    )
+            except Exception as exc:
                 await query.message.reply_text(
-                    f"⚠️ 部分老跳板机同步失败:\n{err_lines}", parse_mode="HTML"
+                    f"❌ 同步老跳板机失败:\n<pre>{_esc(exc)}</pre>", parse_mode="HTML"
                 )
             await _reply_all_statuses(query.message, owner_id)
             return

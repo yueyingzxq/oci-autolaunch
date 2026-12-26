@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 MAX_AUDIT_LOOKBACK_DAYS = 7
-DEFAULT_MAX_PAGES = 60
+DEFAULT_MAX_PAGES = 15
 CHUNK_HOURS = 24
+DEFAULT_TIMEOUT_SECONDS = 15.0
 
 
 def _to_utc(dt: datetime | None) -> datetime | None:
@@ -62,6 +64,7 @@ def query_audit_launch_stats(
     exclude_display_names: set[str] | None = None,
     default_target: str = "",
     max_pages: int = DEFAULT_MAX_PAGES,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Query OCI Audit events to recover historical LaunchInstance attempts and 429 counts."""
     now = (_to_utc(now_utc) or datetime.now(timezone.utc)).replace(microsecond=0)
@@ -89,16 +92,43 @@ def query_audit_launch_stats(
     try:
         config, oci_mod = oci_client.get_raw_config_and_oci()
         audit_client = oci_mod.audit.AuditClient(config)
-        pages_fetched = 0
-        truncated = False
-        chunk_step = timedelta(hours=CHUNK_HOURS)
-        chunk_start = effective_start
+        base_client = getattr(audit_client, "base_client", None)
+        if base_client is not None:
+            try:
+                base_client.timeout = (5, 10)
+            except Exception:
+                pass
 
-        while chunk_start < now and pages_fetched < max_pages:
-            chunk_end = min(chunk_start + chunk_step, now)
+        retry_mod = getattr(oci_mod, "retry", None)
+        none_retry_cls = getattr(retry_mod, "NoneRetryStrategy", None) if retry_mod else None
+        retry_strategy = none_retry_cls() if callable(none_retry_cls) else None
+
+        pages_fetched = 0
+        truncated_reason = ""
+        deadline = time.monotonic() + max(0.01, float(timeout_seconds))
+        chunk_step = timedelta(hours=CHUNK_HOURS)
+        # Walk newest-first so partial results always capture the latest activity
+        chunk_end = now
+
+        while chunk_end > effective_start and not truncated_reason:
+            if pages_fetched >= max_pages:
+                truncated_reason = f"前{max_pages}页"
+                break
+            if time.monotonic() >= deadline:
+                truncated_reason = f"限时{int(timeout_seconds)}s"
+                break
+
+            chunk_start = max(effective_start, chunk_end - chunk_step)
             page: str | None = None
 
-            while pages_fetched < max_pages:
+            while True:
+                if pages_fetched >= max_pages:
+                    truncated_reason = f"前{max_pages}页"
+                    break
+                if time.monotonic() >= deadline:
+                    truncated_reason = f"限时{int(timeout_seconds)}s"
+                    break
+
                 kwargs: dict[str, Any] = {
                     "compartment_id": compartment_id,
                     "start_time": chunk_start,
@@ -106,6 +136,8 @@ def query_audit_launch_stats(
                 }
                 if page:
                     kwargs["page"] = page
+                if retry_strategy is not None:
+                    kwargs["retry_strategy"] = retry_strategy
                 resp = audit_client.list_events(**kwargs)
                 pages_fetched += 1
 
@@ -156,14 +188,11 @@ def query_audit_launch_stats(
                 if not next_page:
                     break
                 page = next_page
-            else:
-                truncated = True
-                break
 
-            chunk_start = chunk_end
+            chunk_end = chunk_start
 
-        if truncated:
-            window_note += f"(前{max_pages}页)"
+        if truncated_reason:
+            window_note = f"最近部分审计({truncated_reason})"
     except Exception as exc:
         logger.warning("查询 OCI 审计日志统计抢机次数失败: %s", exc)
         return {
