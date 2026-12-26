@@ -127,6 +127,37 @@ def _load_completed_state(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _serialize_target_spec(target: InstanceConfig, active: bool = False) -> dict[str, Any]:
+    return {
+        "display_name": target.display_name,
+        "shape": target.shape,
+        "ocpus": float(target.ocpus),
+        "memory_in_gbs": float(target.memory_in_gbs),
+        "boot_volume_size_in_gbs": int(target.boot_volume_size_in_gbs),
+        "active": bool(active),
+    }
+
+
+def _serialize_completed_instance(
+    target: InstanceConfig, info: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "id": str(info.get("id", "")),
+        "display_name": str(info.get("display_name") or target.display_name),
+        "shape": str(info.get("shape") or target.shape),
+        "ocpus": float(info.get("ocpus", target.ocpus) or target.ocpus),
+        "memory_in_gbs": float(
+            info.get("memory_in_gbs", target.memory_in_gbs) or target.memory_in_gbs
+        ),
+        "boot_volume_size_in_gbs": int(
+            info.get("boot_volume_size_in_gbs", target.boot_volume_size_in_gbs)
+            or target.boot_volume_size_in_gbs
+        ),
+        "public_ip": str(info.get("public_ip") or ""),
+        "lifecycle_state": str(info.get("lifecycle_state") or ""),
+    }
+
+
 class LauncherService:
     """Anti-risk-control OCI instance auto-launcher service (single or sequential multi-target)."""
 
@@ -302,6 +333,7 @@ class LauncherService:
         total_targets: int,
         last_status: str,
         created_instances: list[dict[str, Any]] | None = None,
+        pending_targets: list[dict[str, Any]] | None = None,
     ) -> None:
         updated_at = _utc_now_iso()
         stats["last_status"] = last_status
@@ -309,6 +341,9 @@ class LauncherService:
         stats["status"] = status
         if created_instances is not None:
             stats["created_instances"] = created_instances
+            stats["completed_targets"] = created_instances
+        if pending_targets is not None:
+            stats["pending_targets"] = pending_targets
         try:
             _atomic_write_json(self.stats_path, stats)
         except Exception as exc:
@@ -316,6 +351,9 @@ class LauncherService:
 
         rep = getattr(self.cfg, "report", None)
         if rep and rep.webhook_url and rep.token:
+            completed_list = list(
+                stats.get("completed_targets") or stats.get("created_instances") or []
+            )
             payload = {
                 "runner_name": rep.runner_name,
                 "account_label": self.cfg.account_label,
@@ -328,7 +366,9 @@ class LauncherService:
                 "last_status": last_status[:200],
                 "started_at": stats["started_at_iso"],
                 "updated_at": updated_at,
-                "created_instances": list(stats.get("created_instances") or []),
+                "created_instances": completed_list,
+                "completed_targets": completed_list,
+                "pending_targets": list(stats.get("pending_targets") or []),
             }
             self._push_webhook_status(payload)
 
@@ -445,6 +485,22 @@ class LauncherService:
         started_notified = False
         stats = self._load_stats()
         done_count = len(completed_targets)
+        targets_by_name = {t.display_name: t for t in targets}
+
+        def _completed_specs_snapshot() -> list[dict[str, Any]]:
+            snaps: list[dict[str, Any]] = []
+            for name, entry in completed_targets.items():
+                inst_dict = entry.get("instance") or {}
+                tgt_obj = targets_by_name.get(name, targets[0])
+                snaps.append(_serialize_completed_instance(tgt_obj, inst_dict))
+            return snaps
+
+        def _pending_specs_snapshot(active_name: str = "") -> list[dict[str, Any]]:
+            return [
+                _serialize_target_spec(t, active=(t.display_name == active_name))
+                for t in targets
+                if t.display_name not in completed_targets
+            ]
 
         for idx, target in enumerate(targets, start=1):
             if target.display_name in completed_targets:
@@ -548,6 +604,8 @@ class LauncherService:
                 done_count=len(completed_targets),
                 total_targets=len(targets),
                 last_status=last_status,
+                created_instances=_completed_specs_snapshot(),
+                pending_targets=_pending_specs_snapshot(active_name=target.display_name),
             )
 
             # Legacy single-target passes AppConfig to launch_instance; multi-target passes InstanceConfig
@@ -782,15 +840,7 @@ class LauncherService:
                         target_index=1,
                         total_targets=1,
                     )
-                    summary_list = [
-                        {
-                            "id": merged_for_disk.get("id", ""),
-                            "display_name": merged_for_disk.get("display_name", ""),
-                            "shape": merged_for_disk.get("shape", ""),
-                            "public_ip": merged_for_disk.get("public_ip", ""),
-                            "lifecycle_state": merged_for_disk.get("lifecycle_state", ""),
-                        }
-                    ]
+                    summary_list = [_serialize_completed_instance(target, merged_for_disk)]
                     self._report_status_tags(
                         stats,
                         status="COMPLETED",
@@ -800,6 +850,7 @@ class LauncherService:
                         total_targets=1,
                         last_status="created",
                         created_instances=summary_list,
+                        pending_targets=[],
                     )
                     self._maybe_send_private_key(target, merged_for_notify)
                     logger.info(
@@ -831,25 +882,20 @@ class LauncherService:
                     target_index=idx,
                     total_targets=len(targets),
                 )
-                summary_list = [
-                    {
-                        "id": (item.get("instance") or {}).get("id", ""),
-                        "display_name": (item.get("instance") or {}).get("display_name", ""),
-                        "shape": (item.get("instance") or {}).get("shape", ""),
-                        "public_ip": (item.get("instance") or {}).get("public_ip", ""),
-                        "lifecycle_state": (item.get("instance") or {}).get("lifecycle_state", ""),
-                    }
-                    for item in completed_targets.values()
-                ]
+                summary_list = _completed_specs_snapshot()
+                next_pending = _pending_specs_snapshot()
+                if next_pending:
+                    next_pending[0]["active"] = True
                 self._report_status_tags(
                     stats,
                     status="COMPLETED" if all_done else "RUNNING",
-                    target_name=target.display_name,
-                    target_attempts=attempts,
+                    target_name=next_pending[0]["display_name"] if next_pending else target.display_name,
+                    target_attempts=0 if next_pending else attempts,
                     done_count=len(completed_targets),
                     total_targets=len(targets),
                     last_status="created",
                     created_instances=summary_list,
+                    pending_targets=next_pending,
                 )
                 self._maybe_send_private_key(target, merged_for_notify)
                 if not all_done:

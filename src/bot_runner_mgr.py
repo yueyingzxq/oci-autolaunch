@@ -18,6 +18,7 @@ from .oci_client import OciClientWrapper
 from .oci_network import ensure_public_network_ready, inspect_public_network
 from .presets import (
     FREE_SHAPES,
+    TargetSpec,
     compute_remaining_targets,
     get_preset,
     validate_free_tier_targets,
@@ -79,6 +80,70 @@ def parse_snipe_tags(
         "uptime_seconds": uptime_seconds,
         "stale_minutes": stale_minutes,
     }
+
+
+def _planned_specs_for_runner(runner_rec: dict[str, Any]) -> list[TargetSpec]:
+    raw_specs = runner_rec.get("target_specs")
+    if isinstance(raw_specs, list) and raw_specs:
+        out: list[TargetSpec] = []
+        for s in raw_specs:
+            if isinstance(s, dict) and s.get("shape"):
+                out.append(
+                    TargetSpec(
+                        display_name=str(s.get("display_name") or ""),
+                        shape=str(s.get("shape") or ""),
+                        ocpus=float(s.get("ocpus", 1.0) or 1.0),
+                        memory_in_gbs=float(s.get("memory_in_gbs", 1.0) or 1.0),
+                        boot_volume_size_in_gbs=int(s.get("boot_volume_size_in_gbs", 50) or 50),
+                    )
+                )
+        if out:
+            return out
+    preset_key = str(runner_rec.get("preset_key") or "").strip()
+    if preset_key:
+        try:
+            return list(get_preset(preset_key).targets)
+        except Exception:
+            pass
+    return []
+
+
+def _build_progress_lists(
+    runner_rec: dict[str, Any],
+    existing_completed: list[dict[str, Any]],
+    current_target_name: str = "",
+    explicit_completed: list[dict[str, Any]] | None = None,
+    explicit_pending: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (completed_targets, pending_targets) dicts with machine specs."""
+    if explicit_completed is not None and explicit_pending is not None:
+        return list(explicit_completed), list(explicit_pending)
+
+    completed = list(explicit_completed) if explicit_completed is not None else list(existing_completed)
+    planned = _planned_specs_for_runner(runner_rec)
+    if not planned:
+        return completed, []
+
+    remaining, _ = compute_remaining_targets(planned, completed)
+    pending: list[dict[str, Any]] = []
+    active_marked = False
+    for t in remaining:
+        is_active = bool(current_target_name and t.display_name == current_target_name)
+        if is_active:
+            active_marked = True
+        pending.append(
+            {
+                "display_name": t.display_name,
+                "shape": t.shape,
+                "ocpus": float(t.ocpus),
+                "memory_in_gbs": float(t.memory_in_gbs),
+                "boot_volume_size_in_gbs": int(t.boot_volume_size_in_gbs),
+                "active": is_active,
+            }
+        )
+    if pending and not active_marked:
+        pending[0]["active"] = True
+    return completed, pending
 
 
 class RunnerManager:
@@ -370,6 +435,16 @@ class RunnerManager:
             "availability_domain": created["availability_domain"],
             "preset_key": preset_key,
             "targets": [t.display_name for t in effective_targets],
+            "target_specs": [
+                {
+                    "display_name": t.display_name,
+                    "shape": t.shape,
+                    "ocpus": float(t.ocpus),
+                    "memory_in_gbs": float(t.memory_in_gbs),
+                    "boot_volume_size_in_gbs": int(t.boot_volume_size_in_gbs),
+                }
+                for t in effective_targets
+            ],
             "login_mode": login_mode,
             "cloud_init_b64_bytes": len(user_data_b64),
             "network_actions": net_result["actions_taken"],
@@ -429,6 +504,19 @@ class RunnerManager:
                     if cid and cid not in seen_created_ids:
                         seen_created_ids.add(cid)
                         created_instances.append(ci)
+                cur_tgt = push.get("current_target") or ", ".join(r.get("targets") or [])
+                has_explicit = (
+                    "completed_targets" in push
+                    and "pending_targets" in push
+                    and (push.get("completed_targets") or push.get("pending_targets"))
+                )
+                comp_list, pend_list = _build_progress_lists(
+                    r,
+                    existing_completed=push.get("created_instances") or [],
+                    current_target_name=cur_tgt,
+                    explicit_completed=push.get("completed_targets") if has_explicit else None,
+                    explicit_pending=push.get("pending_targets") if has_explicit else None,
+                )
                 active_runners.append(
                     {
                         "instance_id": iid,
@@ -440,7 +528,7 @@ class RunnerManager:
                         "has_telemetry": True,
                         "telemetry_source": str(push.get("source") or "push"),
                         "snipe_status": push.get("status", "RUNNING"),
-                        "current_target": push.get("current_target") or ", ".join(r.get("targets") or []),
+                        "current_target": cur_tgt,
                         "total_attempts": int(push.get("total_attempts", 0) or 0),
                         "target_attempts": int(push.get("target_attempts", 0) or 0),
                         "rate_limit_hits": int(push.get("rate_limit_hits", 0) or 0),
@@ -449,9 +537,12 @@ class RunnerManager:
                         "audit_window_note": str(push.get("audit_window_note", "") or ""),
                         "uptime_seconds": uptime_seconds,
                         "stale_minutes": stale_minutes,
+                        "completed_targets": comp_list,
+                        "pending_targets": pend_list,
                     }
                 )
             else:
+                comp_list, pend_list = _build_progress_lists(r, existing_completed=[])
                 active_runners.append(
                     {
                         "instance_id": iid,
@@ -463,6 +554,8 @@ class RunnerManager:
                         "has_telemetry": False,
                         "telemetry_source": "push" if r.get("push_enabled") else "legacy",
                         "uptime_seconds": uptime_seconds,
+                        "completed_targets": comp_list,
+                        "pending_targets": pend_list,
                     }
                 )
 
@@ -612,12 +705,24 @@ class RunnerManager:
                 "id": str(fi.get("id", "")),
                 "display_name": str(fi.get("display_name", "")),
                 "shape": str(fi.get("shape", "")),
-                "public_ip": "",
+                "ocpus": float(fi.get("ocpus", 0.0) or 0.0),
+                "memory_in_gbs": float(fi.get("memory_in_gbs", 0.0) or 0.0),
+                "boot_volume_size_in_gbs": int(fi.get("boot_volume_size_in_gbs", 0) or 0),
+                "public_ip": str(fi.get("public_ip", "") or ""),
                 "lifecycle_state": str(fi.get("lifecycle_state", "")),
             }
             for fi in free_instances
         ]
+        tracked_by_id = {str(r.get("instance_id", "")): r for r in tracked}
         for ar in active_runners:
+            rec = tracked_by_id.get(ar["instance_id"], ar)
+            comp_list, pend_list = _build_progress_lists(
+                rec,
+                existing_completed=created_summary,
+                current_target_name=str(ar.get("current_target") or ""),
+            )
+            ar["completed_targets"] = comp_list
+            ar["pending_targets"] = pend_list
             if ar.get("tracked") and ar.get("has_telemetry"):
                 src = ar.get("telemetry_source", "tags")
                 cached_source = "audit_cached" if src == "audit" else "tags_cached"
@@ -641,6 +746,8 @@ class RunnerManager:
                         "received_at": sync_now,
                         "audit_window_note": ar.get("audit_window_note", ""),
                         "created_instances": created_summary,
+                        "completed_targets": comp_list,
+                        "pending_targets": pend_list,
                     },
                 )
 

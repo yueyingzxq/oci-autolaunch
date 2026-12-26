@@ -81,6 +81,31 @@ def _format_snipe_status_label(runner: dict[str, Any]) -> str:
     return label
 
 
+def _format_spec_brief(item: dict[str, Any]) -> str:
+    shape = str(item.get("shape", "") or "")
+    ocpus = float(item.get("ocpus", 0) or 0)
+    mem = float(item.get("memory_in_gbs", 0) or 0)
+    disk = int(item.get("boot_volume_size_in_gbs", 0) or 0)
+
+    if shape == "VM.Standard.A1.Flex":
+        label = "ARM"
+    elif shape == "VM.Standard.E2.1.Micro":
+        label = "AMD Micro"
+        if ocpus <= 0:
+            ocpus = 1.0
+        if mem <= 0:
+            mem = 1.0
+    else:
+        label = shape or "VM"
+
+    parts: list[str] = []
+    if ocpus > 0 or mem > 0:
+        parts.append(f"{ocpus:g}C/{mem:g}G")
+    if disk > 0:
+        parts.append(f"{disk}G盘")
+    return f"{label} ({'/'.join(parts)})" if parts else label
+
+
 def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
     label = _format_snipe_status_label(runner)
     src = runner.get("telemetry_source", "")
@@ -149,6 +174,27 @@ def _format_runner_block(runner: dict[str, Any], detailed: bool = False) -> str:
             lines.append(f"  ⚠️ 审计查询报错: <code>{_esc(str(runner['audit_error'])[:200])}</code>")
         elif detailed and src == "legacy":
             lines.append("  提示: 老跳板机无主动推送，可点击「手动查一次 OCI」查看审计统计。")
+
+    # Detailed progress breakdown: completed vs pending targets with machine specs
+    completed_list = runner.get("completed_targets") or []
+    pending_list = runner.get("pending_targets") or []
+    if completed_list:
+        lines.append(f"  ✅ 已完成 ({len(completed_list)}):")
+        for ci in completed_list:
+            spec = _format_spec_brief(ci)
+            ip_part = f" | IP: <code>{_esc(ci['public_ip'])}</code>" if ci.get("public_ip") else ""
+            lines.append(
+                f"    • <code>{_esc(ci.get('display_name'))}</code> — {_esc(spec)}{ip_part}"
+            )
+    if pending_list:
+        lines.append(f"  ⏳ 未完成 ({len(pending_list)}):")
+        for pi in pending_list:
+            spec = _format_spec_brief(pi)
+            marker = "▶ " if pi.get("active") else ""
+            tag = " [抢机中]" if pi.get("active") else ""
+            lines.append(
+                f"    • {marker}<code>{_esc(pi.get('display_name'))}</code> — {_esc(spec)}{tag}"
+            )
     return "\n".join(lines)
 
 
@@ -161,20 +207,31 @@ def _format_account_status_card(status: dict[str, Any], detailed: bool = False) 
 
     runners = status.get("active_runners") or []
     parts = [header]
+    shown_free_ids: set[str] = set()
     if not runners:
         parts.append("• 当前无运行中的抢机跳板机")
     else:
         for r in runners:
             parts.append(_format_runner_block(r, detailed=detailed))
+            for ci in r.get("completed_targets") or []:
+                if ci.get("id"):
+                    shown_free_ids.add(str(ci["id"]))
+                if ci.get("display_name"):
+                    shown_free_ids.add(str(ci["display_name"]))
 
     if detailed:
-        free_insts = status.get("free_instances") or []
+        free_insts = [
+            fi
+            for fi in (status.get("free_instances") or [])
+            if str(fi.get("id", "")) not in shown_free_ids
+            and str(fi.get("display_name", "")) not in shown_free_ids
+        ]
         if free_insts:
             parts.append("已有免费实例:")
             for fi in free_insts:
+                spec = _format_spec_brief(fi)
                 parts.append(
-                    f"  ✅ <code>{_esc(fi.get('display_name'))}</code> | "
-                    f"<code>{_esc(fi.get('shape'))}</code> | {_esc(fi.get('lifecycle_state'))}"
+                    f"  ✅ <code>{_esc(fi.get('display_name'))}</code> — {_esc(spec)} | {_esc(fi.get('lifecycle_state'))}"
                 )
     return "\n".join(parts)
 

@@ -21,30 +21,63 @@ def _utc_now_iso() -> str:
 
 
 def _sanitize_report(raw: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
-    created_raw = raw.get("created_instances") or []
-    created_clean: list[dict[str, str]] = []
-    if isinstance(created_raw, list):
-        for item in created_raw[:5]:
-            if isinstance(item, dict):
-                created_clean.append(
-                    {
-                        "id": str(item.get("id", ""))[:128],
-                        "display_name": str(item.get("display_name", ""))[:128],
-                        "shape": str(item.get("shape", ""))[:64],
-                        "public_ip": str(item.get("public_ip", "") or "")[:64],
-                        "lifecycle_state": str(item.get("lifecycle_state", ""))[:32],
-                    }
-                )
-
     def _int(val: Any) -> int:
         try:
             return max(0, int(val))
         except (TypeError, ValueError):
             return 0
 
+    def _float(val: Any) -> float:
+        try:
+            return max(0.0, float(val))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _clean_completed(items_raw: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if isinstance(items_raw, list):
+            for item in items_raw[:5]:
+                if isinstance(item, dict):
+                    out.append(
+                        {
+                            "id": str(item.get("id", ""))[:128],
+                            "display_name": str(item.get("display_name", ""))[:128],
+                            "shape": str(item.get("shape", ""))[:64],
+                            "ocpus": _float(item.get("ocpus")),
+                            "memory_in_gbs": _float(item.get("memory_in_gbs")),
+                            "boot_volume_size_in_gbs": _int(item.get("boot_volume_size_in_gbs")),
+                            "public_ip": str(item.get("public_ip", "") or "")[:64],
+                            "lifecycle_state": str(item.get("lifecycle_state", ""))[:32],
+                        }
+                    )
+        return out
+
+    def _clean_pending(items_raw: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if isinstance(items_raw, list):
+            for item in items_raw[:5]:
+                if isinstance(item, dict):
+                    out.append(
+                        {
+                            "display_name": str(item.get("display_name", ""))[:128],
+                            "shape": str(item.get("shape", ""))[:64],
+                            "ocpus": _float(item.get("ocpus")),
+                            "memory_in_gbs": _float(item.get("memory_in_gbs")),
+                            "boot_volume_size_in_gbs": _int(item.get("boot_volume_size_in_gbs")),
+                            "active": bool(item.get("active", False)),
+                        }
+                    )
+        return out
+
+    completed_clean = _clean_completed(
+        raw.get("completed_targets") if raw.get("completed_targets") is not None else raw.get("created_instances")
+    )
+    pending_clean = _clean_pending(raw.get("pending_targets"))
+
     return {
         "runner_name": str(binding.get("runner_name") or raw.get("runner_name") or "")[:128],
         "instance_id": str(binding.get("instance_id") or "")[:128],
+        "source": "push",
         "status": str(raw.get("status", "RUNNING"))[:32].upper(),
         "current_target": str(raw.get("current_target", ""))[:128],
         "total_attempts": _int(raw.get("total_attempts")),
@@ -55,7 +88,9 @@ def _sanitize_report(raw: dict[str, Any], binding: dict[str, Any]) -> dict[str, 
         "started_at": str(raw.get("started_at", ""))[:64],
         "updated_at": str(raw.get("updated_at", ""))[:64],
         "received_at": _utc_now_iso(),
-        "created_instances": created_clean,
+        "created_instances": completed_clean,
+        "completed_targets": completed_clean,
+        "pending_targets": pending_clean,
     }
 
 

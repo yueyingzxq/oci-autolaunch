@@ -1252,6 +1252,208 @@ class TestOciAuditFallback(unittest.TestCase):
         self.assertEqual(audit_client.list_events.call_count, 1)
 
 
+class TestProgressBreakdown(unittest.TestCase):
+    def test_multi_target_push_includes_completed_and_pending_specs(self) -> None:
+        import urllib.request
+
+        from src.report_server import StatusReportServer
+
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg_text = f"[DEFAULT]\nuser=u1\nfingerprint={fp}\ntenancy=t1\nregion=ap-tokyo-1\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "tokyo1", cfg_text, pem)
+            store.add_runner(
+                1001,
+                "tokyo1",
+                {
+                    "instance_id": "ocid1.inst..m1",
+                    "display_name": "oci-runner-m1",
+                    "shape": "VM.Standard.E4.Flex",
+                    "preset_key": "arm_amd_default",
+                    "push_enabled": True,
+                },
+            )
+            token = "prog_tok_987654"
+            store.register_report_token(
+                token=token,
+                owner_id=1001,
+                account_name="tokyo1",
+                runner_name="oci-runner-m1",
+                instance_id="ocid1.inst..m1",
+            )
+            srv = StatusReportServer(store=store, host="127.0.0.1", port=0)
+            srv.start()
+            try:
+                base_kwargs = {
+                    "compartment_id": "ocid1.tenancy..t",
+                    "availability_domains": ["AD-1"],
+                    "subnet_id": "ocid1.subnet..s",
+                    "auto_select_image": True,
+                    "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                }
+                cfg = AppConfig(
+                    account_label="tokyo1",
+                    targets=[
+                        InstanceConfig(
+                            display_name="oci-amd-free",
+                            shape=AMD_FREE_SHAPE,
+                            ocpus=1,
+                            memory_in_gbs=1,
+                            boot_volume_size_in_gbs=50,
+                            **base_kwargs,
+                        ),
+                        InstanceConfig(
+                            display_name="oci-arm-free",
+                            shape=ARM_SHAPE,
+                            ocpus=4,
+                            memory_in_gbs=24,
+                            boot_volume_size_in_gbs=150,
+                            **base_kwargs,
+                        ),
+                    ],
+                    rate_limit=RateLimitConfig(heartbeat_interval_hours=0),
+                    telegram=TelegramConfig(enabled=True, bot_token="tok", chat_id="1001"),
+                    runtime=RuntimeConfig(
+                        state_dir=str(Path(tmp) / "r_state"),
+                        log_file=str(Path(tmp) / "r_logs" / "launcher.log"),
+                    ),
+                    report=ReportConfig(
+                        webhook_url=f"http://127.0.0.1:{srv.actual_port}/report",
+                        token=token,
+                        runner_name="oci-runner-m1",
+                        enable_oci_tags=False,
+                        report_every_attempts=1,
+                    ),
+                )
+                oci_client = MagicMock()
+                oci_client.preflight_check.return_value = (["AD-1"], [])
+                oci_client.find_existing_instance.return_value = None
+                oci_client.launch_instance.side_effect = [
+                    {
+                        "id": "ocid1.inst..amd",
+                        "display_name": "oci-amd-free",
+                        "availability_domain": "AD-1",
+                        "shape": AMD_FREE_SHAPE,
+                        "lifecycle_state": "PROVISIONING",
+                    },
+                    RuntimeError("stop after first"),
+                ]
+                oci_client.wait_and_get_instance_ips.return_value = {
+                    "lifecycle_state": "RUNNING",
+                    "public_ip": "203.0.113.10",
+                    "private_ip": "10.0.0.5",
+                }
+                svc = LauncherService(
+                    cfg=cfg, oci_client=oci_client, notifier=MagicMock(), sleep_fn=lambda _: None
+                )
+                try:
+                    svc.run()
+                except Exception:
+                    pass
+
+                # Read local zero-OCI status after AMD finished and ARM is still pending
+                client_factory = MagicMock()
+                mgr = RunnerManager(store, PROJECT_ROOT, client_factory=client_factory)
+                st = mgr.get_local_account_status(1001, "tokyo1")
+                client_factory.assert_not_called()
+
+                r = st["active_runners"][0]
+                self.assertEqual(len(r["completed_targets"]), 1)
+                self.assertEqual(r["completed_targets"][0]["display_name"], "oci-amd-free")
+                self.assertEqual(r["completed_targets"][0]["public_ip"], "203.0.113.10")
+                self.assertEqual(r["completed_targets"][0]["boot_volume_size_in_gbs"], 50)
+                self.assertEqual(len(r["pending_targets"]), 1)
+                self.assertEqual(r["pending_targets"][0]["display_name"], "oci-arm-free")
+                self.assertEqual(r["pending_targets"][0]["ocpus"], 4.0)
+                self.assertEqual(r["pending_targets"][0]["memory_in_gbs"], 24.0)
+                self.assertEqual(r["pending_targets"][0]["boot_volume_size_in_gbs"], 150)
+                self.assertTrue(r["pending_targets"][0]["active"])
+
+                import bot
+
+                card = bot._format_account_status_card(st, detailed=True)
+                self.assertIn("已完成 (1)", card)
+                self.assertIn("AMD Micro (1C/1G/50G盘)", card)
+                self.assertIn("203.0.113.10", card)
+                self.assertIn("未完成 (1)", card)
+                self.assertIn("ARM (4C/24G/150G盘)", card)
+                self.assertIn("[抢机中]", card)
+            finally:
+                srv.stop()
+
+    def test_legacy_runner_computes_completed_and_pending_from_preset(self) -> None:
+        now = datetime(2026, 12, 26, 10, 0, 0, tzinfo=timezone.utc)
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        cfg = f"[DEFAULT]\nuser=u1\nfingerprint={fp}\ntenancy=t1\nregion=ap-singapore-1\n"
+
+        audit_client = MagicMock()
+        audit_client.list_events.return_value = SimpleNamespace(
+            data=[
+                SimpleNamespace(
+                    event_type="com.oraclecloud.computeApi.LaunchInstance.begin",
+                    event_time=now - timedelta(minutes=5),
+                    data=SimpleNamespace(
+                        event_name="LaunchInstance",
+                        resource_name="",
+                        response=SimpleNamespace(status="500", message="Out of host capacity."),
+                        request=None,
+                    ),
+                )
+            ],
+            next_page=None,
+            headers={},
+        )
+        oci_mod = SimpleNamespace(audit=SimpleNamespace(AuditClient=lambda c: audit_client))
+        fake_client = MagicMock()
+        fake_client.get_raw_config_and_oci.return_value = ({"tenancy": "t1"}, oci_mod)
+        fake_client.list_active_instances.return_value = [
+            {
+                "id": "ocid1.inst..old_sg",
+                "display_name": "oci-runner-sg",
+                "shape": "VM.Standard.E4.Flex",
+                "lifecycle_state": "RUNNING",
+                "time_created": (now - timedelta(hours=10)).isoformat(),
+                "freeform_tags": {},
+            },
+            {
+                "id": "ocid1.inst..amd_done",
+                "display_name": "oci-amd-free",
+                "shape": AMD_FREE_SHAPE,
+                "ocpus": 1,
+                "memory_in_gbs": 1,
+                "lifecycle_state": "RUNNING",
+                "freeform_tags": {},
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountStore(tmp)
+            store.save_account(1001, "sg1", cfg, pem)
+            store.add_runner(
+                1001,
+                "sg1",
+                {
+                    "instance_id": "ocid1.inst..old_sg",
+                    "display_name": "oci-runner-sg",
+                    "preset_key": "arm_amd_default",
+                    "push_enabled": False,
+                },
+            )
+            mgr = RunnerManager(store, PROJECT_ROOT, client_factory=lambda _: fake_client)
+            synced = mgr.get_account_snipe_status(1001, "sg1", now_utc=now)
+            r = synced["active_runners"][0]
+            self.assertEqual([c["display_name"] for c in r["completed_targets"]], ["oci-amd-free"])
+            self.assertEqual([p["display_name"] for p in r["pending_targets"]], ["oci-arm-free"])
+
+            # Local cache read also retains completed + pending specs
+            local = mgr.get_local_account_status(1001, "sg1", now_utc=now)
+            lr = local["active_runners"][0]
+            self.assertEqual([c["display_name"] for c in lr["completed_targets"]], ["oci-amd-free"])
+            self.assertEqual([p["display_name"] for p in lr["pending_targets"]], ["oci-arm-free"])
+
+
 class TestPushReportZeroOciCorrelation(unittest.TestCase):
     def test_webhook_push_zero_oci_calls_and_token_revocation(self) -> None:
         import urllib.error
