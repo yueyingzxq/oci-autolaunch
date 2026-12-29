@@ -614,3 +614,13 @@ class OciClientWrapper:
             "public_ip": public_ip,
             "private_ip": private_ip,
         }
+
+    def terminate_instance(
+        self, instance_id: str, preserve_boot_volume: bool = False
+    ) -> None:
+        """Submit asynchronous TerminateInstance request to OCI control plane."""
+        self._ensure_initialized()
+        self._compute.terminate_instance(
+            instance_id=instance_id,
+            preserve_boot_volume=bool(preserve_boot_volume),
+        )

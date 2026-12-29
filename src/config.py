@@ -68,6 +68,9 @@ class RuntimeConfig:
     state_dir: str = "./state"
     log_file: str = "./logs/launcher.log"
     stop_if_instance_exists: bool = True
+    self_terminate_on_complete: bool = False
+    self_terminate_preserve_boot_volume: bool = False
+    self_terminate_delay_seconds: int = 10
 
 
 @dataclass
@@ -254,6 +257,13 @@ def load_config(path: str) -> AppConfig:
         state_dir=_expand_path(str(rt_raw.get("state_dir", "./state")), base_dir=base_dir),
         log_file=_expand_path(str(rt_raw.get("log_file", "./logs/launcher.log")), base_dir=base_dir),
         stop_if_instance_exists=bool(rt_raw.get("stop_if_instance_exists", True)),
+        self_terminate_on_complete=bool(rt_raw.get("self_terminate_on_complete", False)),
+        self_terminate_preserve_boot_volume=bool(
+            rt_raw.get("self_terminate_preserve_boot_volume", False)
+        ),
+        self_terminate_delay_seconds=max(
+            0, int(rt_raw.get("self_terminate_delay_seconds", 10))
+        ),
     )
 
     raw_bot_url = str(rep_raw.get("bot_url", "") or "").strip().rstrip("/")

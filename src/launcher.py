@@ -17,7 +17,8 @@ from typing import Any, Callable
 
 from .config import AppConfig, InstanceConfig, resolve_ssh_public_key, validate_config
 from .oci_errors import ErrorAction, classify_error
-from .telegram_notifier import TelegramNotifier, format_duration
+from .presets import FREE_SHAPES
+from .telegram_notifier import TelegramNotifier, _esc, format_duration
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,97 @@ class LauncherService:
             self.notifier.notify_fatal_error(reason, detail, account_label=self.cfg.account_label)
         else:
             self.notifier.notify_fatal_error(reason, detail)
+
+    def _send_plain_notice(self, text: str) -> None:
+        send_fn = getattr(self.notifier, "send_message", None)
+        if not callable(send_fn):
+            return
+        try:
+            send_fn(text)
+        except Exception as exc:
+            logger.warning("发送辅助通知失败: %s", exc)
+
+    def _maybe_self_terminate(self, completed_instance_ids: set[str]) -> bool:
+        if not self.cfg.runtime.self_terminate_on_complete:
+            return False
+
+        get_self_id = getattr(self.oci_client, "get_self_instance_id", None)
+        self_id = get_self_id() if callable(get_self_id) else None
+        if not isinstance(self_id, str) or not self_id.startswith("ocid1.instance."):
+            logger.warning("未检测到 OCI 实例元数据（可能非 OCI 跳板机），跳过自动销毁。")
+            self._send_plain_notice(
+                "⚠️ 未检测到 OCI 实例元数据（可能非 OCI 跳板机），已跳过自动销毁。"
+            )
+            return False
+
+        if self_id in completed_instance_ids:
+            logger.error(
+                "安全保护拦截：当前实例 OCID (%s) 与已抢目标实例重复，拒绝自动销毁。",
+                self_id,
+            )
+            self._send_plain_notice(
+                "🛡️ 安全保护拦截：当前实例 OCID 与已抢目标实例重复，已拒绝自动销毁。"
+            )
+            return False
+
+        try:
+            detail = self.oci_client.get_instance_detail(self_id)
+        except Exception as exc:
+            logger.warning("查询本机实例规格失败，取消自动销毁: %s", exc)
+            self._send_plain_notice(
+                "⚠️ 查询本机实例规格失败，出于安全已取消自动销毁，请手动检查控制台。"
+            )
+            return False
+
+        shape = str(detail.get("shape") or "")
+        name = str(detail.get("display_name") or self_id)
+        if not shape or shape in FREE_SHAPES:
+            logger.warning(
+                "安全保护拦截：本机 %s (%s) 为免费机型或规格未知，拒绝自动销毁。",
+                name,
+                shape or "未知规格",
+            )
+            self._send_plain_notice(
+                f"🛡️ 安全保护拦截：本机 <code>{_esc(name)}</code> "
+                f"(<code>{_esc(shape or '未知规格')}</code>) 为 Always Free 免费机型或规格未知，"
+                "已拒绝自动销毁。"
+            )
+            return False
+
+        delay = max(0, int(self.cfg.runtime.self_terminate_delay_seconds))
+        preserve_bv = bool(self.cfg.runtime.self_terminate_preserve_boot_volume)
+        bv_text = "保留启动卷" if preserve_bv else "同时删除启动卷（停止计费）"
+        self._send_plain_notice(
+            "🧹 <b>全部目标已抢机完成，即将自动销毁临时跳板机</b>\n"
+            f"实例: <code>{_esc(name)}</code>\n"
+            f"规格: <code>{_esc(shape)}</code>\n"
+            f"OCID: <code>{_esc(self_id)}</code>\n"
+            f"启动卷处理: {bv_text}\n"
+            f"将在 {delay} 秒后提交终结请求（所有目标 IP/密钥已发送完毕）。"
+        )
+
+        if delay > 0:
+            self._sleep_interruptibly(float(delay))
+            if self._stop_event.is_set():
+                logger.info("自毁倒计时期间收到停止信号，已取消自动销毁。")
+                return False
+
+        try:
+            self.oci_client.terminate_instance(self_id, preserve_boot_volume=preserve_bv)
+        except Exception as exc:
+            logger.error("自动销毁临时跳板机失败 (%s): %s", name, exc)
+            self._send_plain_notice(
+                f"⚠️ 自动销毁临时跳板机失败: <code>{_esc(exc)}</code>\n"
+                f"请手动登录 OCI 控制台终结 <code>{_esc(name)}</code>，以免继续消耗赠金。"
+            )
+            return False
+
+        logger.info("已提交跳板机自毁请求: id=%s name=%s preserve_boot_volume=%s", self_id, name, preserve_bv)
+        self._send_plain_notice(
+            "✅ <b>已提交跳板机自毁请求</b>\n"
+            f"实例 <code>{_esc(name)}</code> 将在约 1 分钟内由 OCI 后台彻底释放并停止消耗赠金。"
+        )
+        return True
 
     def _load_stats(self) -> dict[str, Any]:
         raw = _load_completed_state(self.stats_path)
@@ -930,6 +1022,8 @@ class LauncherService:
                     merged_for_disk.get("id"),
                     merged_for_disk.get("public_ip"),
                 )
+                created_id = str(merged_for_disk.get("id") or "")
+                self._maybe_self_terminate({created_id} if created_id else set())
                 return EXIT_SUCCESS
 
             completed_targets[target.display_name] = {
@@ -1006,4 +1100,10 @@ class LauncherService:
                 list(completed_targets.values()), account_label=self.cfg.account_label
             )
             logger.info("全部 %d 台目标实例已抢机完成，服务退出。", len(targets))
+            completed_ids = {
+                str((e.get("instance") or {}).get("id") or "")
+                for e in completed_targets.values()
+                if (e.get("instance") or {}).get("id")
+            }
+            self._maybe_self_terminate(completed_ids)
         return EXIT_SUCCESS

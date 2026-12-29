@@ -835,6 +835,224 @@ class TestRoundRobinMultiTarget(unittest.TestCase):
                 srv.stop()
 
 
+class TestJumpHostSelfTermination(unittest.TestCase):
+    def _make_cfg(self, tmp: str, *, enabled: bool = True, multi: bool = True, delay: int = 10) -> AppConfig:
+        arm = InstanceConfig(
+            display_name="oci-arm-free",
+            compartment_id="ocid1.tenancy..t",
+            availability_domains=["AD-1"],
+            subnet_id="ocid1.subnet..s",
+            image_id="ocid1.image..arm",
+            shape=ARM_SHAPE,
+            ocpus=4,
+            memory_in_gbs=24,
+            boot_volume_size_in_gbs=150,
+            ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+            login_mode="ssh_key",
+        )
+        amd = InstanceConfig(
+            display_name="oci-amd-free",
+            compartment_id="ocid1.tenancy..t",
+            availability_domains=["AD-1"],
+            subnet_id="ocid1.subnet..s",
+            image_id="ocid1.image..amd",
+            shape=AMD_FREE_SHAPE,
+            ocpus=1,
+            memory_in_gbs=1,
+            boot_volume_size_in_gbs=50,
+            ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+            login_mode="ssh_key",
+        )
+        return AppConfig(
+            account_label="st-acct",
+            instance=arm,
+            targets=[arm, amd] if multi else [],
+            rate_limit=RateLimitConfig(heartbeat_interval_hours=24),
+            telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+            report=ReportConfig(enable_oci_tags=False),
+            runtime=RuntimeConfig(
+                state_dir=str(Path(tmp) / "state"),
+                log_file=str(Path(tmp) / "logs" / "launcher.log"),
+                self_terminate_on_complete=enabled,
+                self_terminate_preserve_boot_volume=False,
+                self_terminate_delay_seconds=delay,
+            ),
+        )
+
+    def test_self_terminate_multi_target_runs_strictly_after_all_notifications(self) -> None:
+        events: list[str] = []
+        sleeps: list[float] = []
+        self_id = "ocid1.instance.oc1.ap-singapore-1.runnerpaid"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_key = Path(tmp) / "target.key"
+            priv_key.write_text("KEY_CONTENT", encoding="utf-8")
+            cfg = self._make_cfg(tmp, enabled=True, multi=True, delay=10)
+            for t in cfg.effective_targets():
+                t.ssh_private_key_file = str(priv_key)
+
+            oci_client = MagicMock()
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.get_self_instance_id.return_value = self_id
+            oci_client.get_instance_detail.return_value = {
+                "id": self_id,
+                "display_name": "oci-jump-paid",
+                "shape": "VM.Standard.E4.Flex",
+            }
+            oci_client.launch_instance.side_effect = [
+                {"id": "ocid1.instance..arm1", "display_name": "oci-arm-free", "availability_domain": "AD-1", "shape": ARM_SHAPE, "lifecycle_state": "PROVISIONING"},
+                {"id": "ocid1.instance..amd1", "display_name": "oci-amd-free", "availability_domain": "AD-1", "shape": AMD_FREE_SHAPE, "lifecycle_state": "PROVISIONING"},
+            ]
+            oci_client.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.20"}
+            oci_client.terminate_instance.side_effect = lambda iid, preserve_boot_volume=False: events.append(
+                f"terminate:{iid}:{preserve_boot_volume}"
+            )
+
+            notifier = MagicMock()
+            notifier.notify_success.side_effect = lambda *a, **kw: events.append("notify_success")
+            notifier.send_document.side_effect = lambda *a, **kw: (events.append("send_document"), True)[1]
+            notifier.notify_all_completed.side_effect = lambda *a, **kw: events.append("notify_all_completed")
+
+            svc = LauncherService(cfg=cfg, oci_client=oci_client, notifier=notifier, sleep_fn=sleeps.append, clock_fn=lambda: 100.0)
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+
+            term_entry = f"terminate:{self_id}:False"
+            self.assertIn(term_entry, events)
+            term_idx = events.index(term_entry)
+            self.assertGreater(term_idx, events.index("notify_all_completed"))
+            self.assertEqual(events.count("notify_success"), 2)
+            self.assertEqual(events.count("send_document"), 2)
+            self.assertEqual(sleeps[-1], 10.0)
+
+    def test_self_terminate_single_target_runs_after_key_delivery(self) -> None:
+        events: list[str] = []
+        self_id = "ocid1.instance.oc1.ap-tokyo-1.runnerpaid"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_key = Path(tmp) / "target.key"
+            priv_key.write_text("KEY_CONTENT", encoding="utf-8")
+            cfg = self._make_cfg(tmp, enabled=True, multi=False, delay=0)
+            cfg.instance.ssh_private_key_file = str(priv_key)
+
+            oci_client = MagicMock()
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.get_self_instance_id.return_value = self_id
+            oci_client.get_instance_detail.return_value = {
+                "id": self_id,
+                "display_name": "oci-jump-paid",
+                "shape": "VM.Standard.E4.Flex",
+            }
+            oci_client.launch_instance.return_value = {
+                "id": "ocid1.instance..arm1",
+                "display_name": "oci-arm-free",
+                "availability_domain": "AD-1",
+                "shape": ARM_SHAPE,
+                "lifecycle_state": "PROVISIONING",
+            }
+            oci_client.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.21"}
+            oci_client.terminate_instance.side_effect = lambda iid, preserve_boot_volume=False: events.append("terminate")
+
+            notifier = MagicMock()
+            notifier.notify_success.side_effect = lambda *a, **kw: events.append("notify_success")
+            notifier.send_document.side_effect = lambda *a, **kw: (events.append("send_document"), True)[1]
+
+            svc = LauncherService(cfg=cfg, oci_client=oci_client, notifier=notifier, sleep_fn=lambda _: None, clock_fn=lambda: 100.0)
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            self.assertEqual(events, ["notify_success", "send_document", "terminate"])
+
+    def test_self_terminate_blocks_free_shapes(self) -> None:
+        for free_shape in (ARM_SHAPE, AMD_FREE_SHAPE):
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = self._make_cfg(tmp, enabled=True, multi=False, delay=0)
+                oci_client = MagicMock()
+                oci_client.preflight_check.return_value = (["AD-1"], [])
+                oci_client.find_existing_instance.return_value = None
+                oci_client.get_self_instance_id.return_value = "ocid1.instance.oc1..freevm"
+                oci_client.get_instance_detail.return_value = {
+                    "id": "ocid1.instance.oc1..freevm",
+                    "display_name": "my-free-vm",
+                    "shape": free_shape,
+                }
+                oci_client.launch_instance.return_value = {
+                    "id": "ocid1.instance..target",
+                    "display_name": "oci-arm-free",
+                    "availability_domain": "AD-1",
+                    "shape": ARM_SHAPE,
+                    "lifecycle_state": "PROVISIONING",
+                }
+                oci_client.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.22"}
+                notifier = MagicMock()
+                svc = LauncherService(cfg=cfg, oci_client=oci_client, notifier=notifier, sleep_fn=lambda _: None, clock_fn=lambda: 100.0)
+                self.assertEqual(svc.run(), EXIT_SUCCESS)
+                oci_client.terminate_instance.assert_not_called()
+                self.assertTrue(any("安全保护拦截" in str(c) for c in notifier.send_message.call_args_list))
+
+    def test_self_terminate_blocks_if_self_id_matches_target_id(self) -> None:
+        shared_id = "ocid1.instance.oc1..sameid"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(tmp, enabled=True, multi=False, delay=0)
+            oci_client = MagicMock()
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.get_self_instance_id.return_value = shared_id
+            oci_client.get_instance_detail.return_value = {"id": shared_id, "display_name": "x", "shape": "VM.Standard.E4.Flex"}
+            oci_client.launch_instance.return_value = {
+                "id": shared_id,
+                "display_name": "oci-arm-free",
+                "availability_domain": "AD-1",
+                "shape": ARM_SHAPE,
+                "lifecycle_state": "PROVISIONING",
+            }
+            oci_client.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.23"}
+            notifier = MagicMock()
+            svc = LauncherService(cfg=cfg, oci_client=oci_client, notifier=notifier, sleep_fn=lambda _: None, clock_fn=lambda: 100.0)
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            oci_client.terminate_instance.assert_not_called()
+            self.assertTrue(any("重复" in str(c) for c in notifier.send_message.call_args_list))
+
+    def test_self_terminate_disabled_by_default_and_handles_api_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(tmp, enabled=False, multi=False, delay=0)
+            oci_client = MagicMock()
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.launch_instance.return_value = {
+                "id": "ocid1.instance..t1",
+                "display_name": "oci-arm-free",
+                "availability_domain": "AD-1",
+                "shape": ARM_SHAPE,
+                "lifecycle_state": "PROVISIONING",
+            }
+            oci_client.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.24"}
+            notifier = MagicMock()
+            svc = LauncherService(cfg=cfg, oci_client=oci_client, notifier=notifier, sleep_fn=lambda _: None, clock_fn=lambda: 100.0)
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            oci_client.terminate_instance.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(tmp, enabled=True, multi=False, delay=0)
+            oci_client = MagicMock()
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.get_self_instance_id.return_value = "ocid1.instance.oc1..paiderr"
+            oci_client.get_instance_detail.return_value = {"id": "ocid1.instance.oc1..paiderr", "display_name": "jump-err", "shape": "VM.Standard.E4.Flex"}
+            oci_client.launch_instance.return_value = {
+                "id": "ocid1.instance..t2",
+                "display_name": "oci-arm-free",
+                "availability_domain": "AD-1",
+                "shape": ARM_SHAPE,
+                "lifecycle_state": "PROVISIONING",
+            }
+            oci_client.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.25"}
+            oci_client.terminate_instance.side_effect = RuntimeError("API timeout")
+            notifier = MagicMock()
+            svc = LauncherService(cfg=cfg, oci_client=oci_client, notifier=notifier, sleep_fn=lambda _: None, clock_fn=lambda: 100.0)
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            self.assertTrue(any("自动销毁临时跳板机失败" in str(c) for c in notifier.send_message.call_args_list))
+
+
 class TestBotCommandsAndScripts(unittest.TestCase):
     def test_register_bot_commands_role_based_and_fault_tolerant(self) -> None:
         import asyncio

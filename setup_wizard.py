@@ -44,6 +44,8 @@ def build_node_config_dict(
     heartbeat_push_minutes: float = 30.0,
     heartbeat_interval_hours: float = 24.0,
     report_every_attempts: int = 1,
+    self_terminate_on_complete: bool = False,
+    self_terminate_preserve_boot_volume: bool = False,
 ) -> dict[str, Any]:
     """Build config.yaml dictionary in Bot-relay mode (no Telegram Bot Token on jump host)."""
     if login_mode not in ("ssh_key", "password", "both"):
@@ -108,6 +110,9 @@ def build_node_config_dict(
             "state_dir": "./state",
             "log_file": "./logs/launcher.log",
             "stop_if_instance_exists": True,
+            "self_terminate_on_complete": bool(self_terminate_on_complete),
+            "self_terminate_preserve_boot_volume": bool(self_terminate_preserve_boot_volume),
+            "self_terminate_delay_seconds": 10,
         },
     }
 
@@ -345,6 +350,24 @@ def run_wizard(args: argparse.Namespace) -> int:
         return 1
 
     login_mode = _prompt_login_mode()
+    self_terminate_on_complete = False
+    self_id = client.get_self_instance_id()
+    if self_id:
+        try:
+            self_detail = client.get_instance_detail(self_id)
+        except Exception as exc:
+            print(f"\n[提示] 无法查询当前跳板机规格（已默认关闭完成后自毁）: {exc}")
+        else:
+            self_shape = str(self_detail.get("shape") or "")
+            self_name = str(self_detail.get("display_name") or self_id)
+            if self_shape and self_shape not in FREE_SHAPES:
+                print(f"\n检测到当前跳板机为临时付费机型: {self_name} ({self_shape})")
+                ans = input(
+                    "全部目标抢机成功且密钥/通知发送完毕后，是否自动销毁本机及启动卷以节省赠金？[Y/n]: "
+                ).strip().lower()
+                self_terminate_on_complete = ans in ("", "y", "yes")
+            else:
+                print("\n检测到本机为 Always Free 免费机型，自动关闭完成后自毁功能以防误删。")
     priv_key, pub_key = _ensure_target_ssh_key()
 
     cfg_dict = build_node_config_dict(
@@ -359,6 +382,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         oci_config_file=str(oci_cfg_path),
         ssh_public_key_file=str(pub_key),
         ssh_private_key_file=str(priv_key),
+        self_terminate_on_complete=self_terminate_on_complete,
     )
 
     cfg_out = app_dir / "config.yaml"
@@ -373,7 +397,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         relay = BotRelayNotifier(bot_url=bot_url, token=token, node_name=node_name)
         if relay.send_message(
             f"🔔 <b>节点 <code>{node_name}</code> 部署向导测试成功</b>\n"
-            "即将启动 systemd 后台抢机服务（每 30 分钟静默心跳，每天 1 次运行汇报，抢到立即通知）。"
+            "即将启动 systemd 后台抢机服务（每轮抢机静默同步实时次数，每天 1 次运行汇报，抢到立即通知）。"
         ):
             print("✅ 测试通知已通过 Bot 中转发送到你的 Telegram 私聊！")
         else:

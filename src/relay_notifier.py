@@ -139,7 +139,7 @@ class BotRelayNotifier:
                 f"  {i}. <code>{_esc(t.display_name)}</code> — <code>{_esc(_format_target_spec(t))}</code>"
                 for i, t in enumerate(queue, start=1)
             )
-            body_lines = f"串行队列 ({len(queue)} 台):\n{items}\n"
+            body_lines = f"轮询队列 ({len(queue)} 台):\n{items}\n"
 
         msg = (
             "🚀 <b>OCI 自动抢机节点已上线</b>\n"
