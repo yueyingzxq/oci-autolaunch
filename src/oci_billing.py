@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -220,4 +220,101 @@ def check_trial_credit_eligibility(
         "trial_days_remaining": None,
         "summary": "无法确认赠金余额或账龄",
         "error": "无法获取赠金余额或账号创建日期，出于安全已阻止使用赠金开跳板机。",
+    }
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return _to_utc(dt)
+
+
+def evaluate_trial_expiry_deadline(
+    trial_info: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+    max_trial_days: float = 29.5,
+    buffer_hours: float = 12.0,
+    min_credit: float = 5.0,
+) -> dict[str, Any]:
+    """Evaluate whether a paid jump host should self-terminate to avoid post-trial billing.
+
+    Never returns should_terminate=True on unknown/missing billing information.
+    """
+    now = _to_utc(now_utc) or datetime.now(timezone.utc)
+    source = str((trial_info or {}).get("source") or "unknown")
+
+    if source == "credit_api":
+        remaining = _to_float(trial_info.get("credit_remaining"))
+        currency = str(trial_info.get("currency") or "USD")
+        time_end = _parse_iso_utc(trial_info.get("time_end"))
+        cutoff = (
+            time_end - timedelta(hours=max(0.0, float(buffer_hours)))
+            if time_end is not None
+            else None
+        )
+        hours_remaining = (
+            (cutoff - now).total_seconds() / 3600.0 if cutoff is not None else None
+        )
+
+        if remaining is not None and min_credit > 0 and remaining <= float(min_credit):
+            return {
+                "should_terminate": True,
+                "reason": f"赠金余额已降至安全阈值以下（剩余 {remaining:.2f} {currency}，阈值 {min_credit:g}）",
+                "cutoff_utc": cutoff,
+                "hours_remaining": 0.0,
+            }
+        if cutoff is not None and now >= cutoff:
+            end_str = time_end.strftime("%Y-%m-%d %H:%M UTC") if time_end else ""
+            return {
+                "should_terminate": True,
+                "reason": f"距离赠金到期（{end_str}）不足 {buffer_hours:g} 小时",
+                "cutoff_utc": cutoff,
+                "hours_remaining": 0.0,
+            }
+        return {
+            "should_terminate": False,
+            "reason": "",
+            "cutoff_utc": cutoff,
+            "hours_remaining": hours_remaining,
+        }
+
+    if source == "account_age":
+        created_at = _parse_iso_utc(trial_info.get("account_created_at"))
+        if created_at is None:
+            return {
+                "should_terminate": False,
+                "reason": "",
+                "cutoff_utc": None,
+                "hours_remaining": None,
+            }
+        cutoff = created_at + timedelta(days=float(max_trial_days))
+        hours_remaining = (cutoff - now).total_seconds() / 3600.0
+        if now >= cutoff:
+            age_days = max(0.0, (now - created_at).total_seconds() / 86400.0)
+            return {
+                "should_terminate": True,
+                "reason": f"跳板机所属账号账龄已达 {age_days:.2f} 天（安全阈值 {max_trial_days:g} 天，距 30 天满期不足 {(TRIAL_WINDOW_DAYS - max_trial_days) * 24:.0f} 小时）",
+                "cutoff_utc": cutoff,
+                "hours_remaining": 0.0,
+            }
+        return {
+            "should_terminate": False,
+            "reason": "",
+            "cutoff_utc": cutoff,
+            "hours_remaining": hours_remaining,
+        }
+
+    return {
+        "should_terminate": False,
+        "reason": "",
+        "cutoff_utc": None,
+        "hours_remaining": None,
     }

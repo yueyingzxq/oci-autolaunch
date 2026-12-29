@@ -52,6 +52,7 @@ def build_node_config_dict(
     self_terminate_preserve_boot_volume: bool = False,
     self_terminate_oci_config_file: str = "",
     self_terminate_oci_profile: str = "DEFAULT",
+    self_terminate_on_trial_expiry: bool | None = None,
 ) -> dict[str, Any]:
     """Build config.yaml dictionary in Bot-relay mode (no Telegram Bot Token on jump host)."""
     if login_mode not in ("ssh_key", "password", "both"):
@@ -121,6 +122,15 @@ def build_node_config_dict(
             "self_terminate_delay_seconds": 10,
             "self_terminate_oci_config_file": self_terminate_oci_config_file.strip(),
             "self_terminate_oci_profile": self_terminate_oci_profile.strip() or "DEFAULT",
+            "self_terminate_on_trial_expiry": (
+                bool(self_terminate_on_complete)
+                if self_terminate_on_trial_expiry is None
+                else bool(self_terminate_on_trial_expiry)
+            ),
+            "trial_expiry_max_days": 29.5,
+            "trial_expiry_buffer_hours": 12.0,
+            "trial_expiry_min_credit": 5.0,
+            "trial_expiry_check_interval_hours": 6.0,
         },
     }
 
@@ -435,7 +445,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         if self_shape and self_shape not in FREE_SHAPES:
             print(f"\n检测到当前跳板机为临时付费机型: {self_name} ({self_shape})")
             ans = input(
-                "全部目标抢机成功且密钥/通知发送完毕后，是否自动销毁本机及启动卷以节省赠金？[Y/n]: "
+                "是否在【抢机全部完成后】以及【满 29.5 天/赠金将尽前】自动销毁本机及启动卷以防扣费？[Y/n]: "
             ).strip().lower()
             self_terminate_on_complete = ans in ("", "y", "yes")
         else:
@@ -447,8 +457,8 @@ def run_wizard(args: argparse.Namespace) -> int:
             print("\n检测到本跳板机为 Always Free 免费机型，自动关闭完成后自毁功能以防误删。")
         else:
             print(f"\n=== 跨账号跳板机自毁选项（本机: {host_name} / {host_shape or '未知规格'}）===")
-            print("  1. 不配置（默认）— 抢机完成后发通知提醒你手动到跳板机所属账号（B 账号）控制台销毁本机")
-            print("  2. 额外配置跳板机所属账号（B 账号）API Key — 全部抢机完成后自动销毁本机及启动卷")
+            print("  1. 不配置（默认）— 抢机完成后发通知提醒你手动到跳板机所属账号控制台销毁本机")
+            print("  2. 额外配置跳板机所属账号 API Key — 【抢完后】及【满 29.5 天/赠金将尽前】自动销毁本机及启动卷")
             st_choice = input("请输入序号 [1-2，默认 1]: ").strip() or "1"
             if st_choice == "2":
                 host_cfg_path = _setup_oci_credentials(

@@ -73,6 +73,11 @@ class RuntimeConfig:
     self_terminate_delay_seconds: int = 10
     self_terminate_oci_config_file: str = ""
     self_terminate_oci_profile: str = "DEFAULT"
+    self_terminate_on_trial_expiry: bool = False
+    trial_expiry_max_days: float = 29.5
+    trial_expiry_buffer_hours: float = 12.0
+    trial_expiry_min_credit: float = 5.0
+    trial_expiry_check_interval_hours: float = 6.0
 
 
 @dataclass
@@ -277,6 +282,21 @@ def load_config(path: str) -> AppConfig:
         self_terminate_oci_profile=(
             str(rt_raw.get("self_terminate_oci_profile", "DEFAULT") or "DEFAULT").strip()
         ),
+        self_terminate_on_trial_expiry=bool(
+            rt_raw.get("self_terminate_on_trial_expiry", False)
+        ),
+        trial_expiry_max_days=max(
+            1.0, min(29.9, float(rt_raw.get("trial_expiry_max_days", 29.5)))
+        ),
+        trial_expiry_buffer_hours=max(
+            0.0, float(rt_raw.get("trial_expiry_buffer_hours", 12.0))
+        ),
+        trial_expiry_min_credit=max(
+            0.0, float(rt_raw.get("trial_expiry_min_credit", 5.0))
+        ),
+        trial_expiry_check_interval_hours=max(
+            0.5, float(rt_raw.get("trial_expiry_check_interval_hours", 6.0))
+        ),
     )
 
     raw_bot_url = str(rep_raw.get("bot_url", "") or "").strip().rstrip("/")
@@ -426,7 +446,10 @@ def validate_config(cfg: AppConfig, require_instance_ids: bool = True) -> list[s
         errors.extend(validate_free_tier_targets(targets))
 
     if (
-        cfg.runtime.self_terminate_on_complete
+        (
+            cfg.runtime.self_terminate_on_complete
+            or cfg.runtime.self_terminate_on_trial_expiry
+        )
         and cfg.runtime.self_terminate_oci_config_file
         and not Path(cfg.runtime.self_terminate_oci_config_file).expanduser().is_file()
     ):

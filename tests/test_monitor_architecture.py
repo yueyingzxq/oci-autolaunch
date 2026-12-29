@@ -1212,6 +1212,267 @@ class TestJumpHostSelfTermination(unittest.TestCase):
             self.assertFalse(any("self_terminate_oci_config_file" in e for e in validate_config(loaded, require_instance_ids=False)))
 
 
+class TestTrialExpirySafetyNet(unittest.TestCase):
+    def _mock_billing_client(
+        self,
+        *,
+        created_at: datetime | None = None,
+        credit_remaining: float | None = None,
+        time_end: datetime | None = None,
+        self_id: str = "ocid1.instance.oc1..jump",
+        shape: str = "VM.Standard.E4.Flex",
+    ) -> MagicMock:
+        c = MagicMock()
+        c.preflight_check.return_value = (["AD-1"], [])
+        c.find_existing_instance.return_value = None
+        c.get_self_instance_id.return_value = self_id
+        c.get_instance_detail.return_value = {
+            "id": self_id,
+            "display_name": "jump-host",
+            "shape": shape,
+        }
+        cfg_dict = {"tenancy": "ocid1.tenancy..t", "user": "ocid1.user..u", "region": "ap-tokyo-1"}
+
+        sub = MagicMock()
+        if credit_remaining is not None:
+            sub.list_subscribed_services.return_value = SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        available_amount=str(credit_remaining),
+                        currency=SimpleNamespace(iso_code="USD"),
+                        time_end=time_end,
+                    )
+                ]
+            )
+        else:
+            sub.list_subscribed_services.side_effect = RuntimeError("no onesub")
+
+        idc = MagicMock()
+        if created_at is not None:
+            idc.get_compartment.return_value = SimpleNamespace(data=SimpleNamespace(time_created=created_at))
+            idc.get_user.return_value = SimpleNamespace(data=SimpleNamespace(time_created=created_at))
+        else:
+            idc.get_compartment.side_effect = RuntimeError("no id")
+            idc.get_user.side_effect = RuntimeError("no id")
+
+        c.get_raw_config_and_oci.return_value = (
+            cfg_dict,
+            SimpleNamespace(
+                onesubscription=SimpleNamespace(SubscribedServiceClient=lambda _: sub),
+                identity=SimpleNamespace(IdentityClient=lambda _: idc),
+            ),
+        )
+        return c
+
+    def test_evaluate_trial_expiry_deadline_cases(self) -> None:
+        from src.oci_billing import evaluate_trial_expiry_deadline
+
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        # Day 29.0 -> False, 12h left until 29.5
+        v1 = evaluate_trial_expiry_deadline(
+            {"source": "account_age", "account_created_at": (now - timedelta(days=29.0)).isoformat()},
+            now_utc=now,
+        )
+        self.assertFalse(v1["should_terminate"])
+        self.assertAlmostEqual(v1["hours_remaining"], 12.0, places=1)
+
+        # Day 29.5 -> True
+        v2 = evaluate_trial_expiry_deadline(
+            {"source": "account_age", "account_created_at": (now - timedelta(days=29.5)).isoformat()},
+            now_utc=now,
+        )
+        self.assertTrue(v2["should_terminate"])
+
+        # credit_api: time_end within 12h -> True
+        v3 = evaluate_trial_expiry_deadline(
+            {
+                "source": "credit_api",
+                "credit_remaining": 100.0,
+                "currency": "USD",
+                "time_end": (now + timedelta(hours=10)).isoformat(),
+            },
+            now_utc=now,
+        )
+        self.assertTrue(v3["should_terminate"])
+
+        # credit_api: balance <= min_credit -> True
+        v4 = evaluate_trial_expiry_deadline(
+            {
+                "source": "credit_api",
+                "credit_remaining": 4.5,
+                "currency": "USD",
+                "time_end": (now + timedelta(days=10)).isoformat(),
+            },
+            now_utc=now,
+        )
+        self.assertTrue(v4["should_terminate"])
+
+        # unknown -> never terminates
+        v5 = evaluate_trial_expiry_deadline({"source": "unknown"}, now_utc=now)
+        self.assertFalse(v5["should_terminate"])
+
+    def test_same_account_day_29_6_triggers_auto_destruct_before_launch(self) -> None:
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                account_label="trial-exp",
+                instance=InstanceConfig(
+                    display_name="oci-arm-free",
+                    compartment_id="ocid1.tenancy..t",
+                    availability_domains=["AD-1"],
+                    subnet_id="ocid1.subnet..s",
+                    image_id="ocid1.image..i",
+                    shape=ARM_SHAPE,
+                    ocpus=4,
+                    memory_in_gbs=24,
+                    boot_volume_size_in_gbs=150,
+                    ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                ),
+                rate_limit=RateLimitConfig(heartbeat_interval_hours=24),
+                telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+                report=ReportConfig(enable_oci_tags=False),
+                runtime=RuntimeConfig(
+                    state_dir=str(Path(tmp) / "state"),
+                    log_file=str(Path(tmp) / "logs" / "l.log"),
+                    self_terminate_on_complete=True,
+                    self_terminate_on_trial_expiry=True,
+                    self_terminate_delay_seconds=0,
+                    trial_expiry_max_days=29.5,
+                ),
+            )
+            client = self._mock_billing_client(created_at=now - timedelta(days=29.6))
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=client,
+                notifier=notifier,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                utc_now_fn=lambda: now,
+            )
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            client.launch_instance.assert_not_called()
+            client.terminate_instance.assert_called_once_with(
+                "ocid1.instance.oc1..jump", preserve_boot_volume=False
+            )
+            self.assertTrue(any("防扣费兜底自毁" in str(c) for c in notifier.send_message.call_args_list))
+
+    def test_cross_account_uses_host_account_age_not_expired_target_age(self) -> None:
+        base_now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        now_box = [base_now]
+        with tempfile.TemporaryDirectory() as tmp:
+            host_cfg_path = Path(tmp) / "config_host"
+            host_cfg_path.write_text("[DEFAULT]\n", encoding="utf-8")
+            cfg = AppConfig(
+                account_label="expired-target",
+                instance=InstanceConfig(
+                    display_name="oci-arm-free",
+                    compartment_id="ocid1.tenancy..t",
+                    availability_domains=["AD-1"],
+                    subnet_id="ocid1.subnet..s",
+                    image_id="ocid1.image..i",
+                    shape=ARM_SHAPE,
+                    ocpus=4,
+                    memory_in_gbs=24,
+                    boot_volume_size_in_gbs=150,
+                    ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                ),
+                rate_limit=RateLimitConfig(heartbeat_interval_hours=24),
+                telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+                report=ReportConfig(enable_oci_tags=False),
+                runtime=RuntimeConfig(
+                    state_dir=str(Path(tmp) / "state"),
+                    log_file=str(Path(tmp) / "logs" / "l.log"),
+                    self_terminate_on_complete=True,
+                    self_terminate_on_trial_expiry=True,
+                    self_terminate_delay_seconds=0,
+                    self_terminate_oci_config_file=str(host_cfg_path),
+                    trial_expiry_max_days=29.5,
+                    trial_expiry_check_interval_hours=6.0,
+                ),
+            )
+            # Target account is 60 days old (expired), host account is only 10 days old initially!
+            target_client = self._mock_billing_client(
+                created_at=base_now - timedelta(days=60),
+                self_id="ocid1.instance.oc1..hostpaid",
+            )
+            host_client = self._mock_billing_client(
+                created_at=base_now - timedelta(days=10),
+                self_id="ocid1.instance.oc1..hostpaid",
+                shape="VM.Standard.E4.Flex",
+            )
+
+            # First attempt returns capacity error and advances UTC clock past host's 29.5-day mark
+            def _launch(*args, **kwargs):
+                now_box[0] = base_now + timedelta(days=20)
+                raise FakeCapErr()
+
+            target_client.launch_instance.side_effect = _launch
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=target_client,
+                notifier=notifier,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                host_oci_client_factory=lambda p, pr: host_client,
+                utc_now_fn=lambda: now_box[0],
+            )
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            # Attempt 1 proceeded (did NOT falsely expire on target's 60-day age),
+            # then attempt 2 detected host reached Day 30 and destroyed HOST VM via host_client!
+            self.assertEqual(target_client.launch_instance.call_count, 1)
+            target_client.terminate_instance.assert_not_called()
+            host_client.terminate_instance.assert_called_once_with(
+                "ocid1.instance.oc1..hostpaid", preserve_boot_volume=False
+            )
+
+    def test_trial_expiry_still_blocks_free_shape_jump_host(self) -> None:
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                account_label="free-exp",
+                instance=InstanceConfig(
+                    display_name="oci-arm-free",
+                    compartment_id="ocid1.tenancy..t",
+                    availability_domains=["AD-1"],
+                    subnet_id="ocid1.subnet..s",
+                    image_id="ocid1.image..i",
+                    shape=ARM_SHAPE,
+                    ocpus=4,
+                    memory_in_gbs=24,
+                    boot_volume_size_in_gbs=150,
+                    ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                ),
+                rate_limit=RateLimitConfig(heartbeat_interval_hours=24),
+                telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+                report=ReportConfig(enable_oci_tags=False),
+                runtime=RuntimeConfig(
+                    state_dir=str(Path(tmp) / "state"),
+                    log_file=str(Path(tmp) / "logs" / "l.log"),
+                    self_terminate_on_trial_expiry=True,
+                    self_terminate_delay_seconds=0,
+                    trial_expiry_max_days=29.5,
+                ),
+            )
+            client = self._mock_billing_client(
+                created_at=now - timedelta(days=29.7),
+                shape=ARM_SHAPE,
+            )
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=client,
+                notifier=notifier,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                utc_now_fn=lambda: now,
+            )
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            client.terminate_instance.assert_not_called()
+            self.assertTrue(any("安全保护拦截" in str(c) for c in notifier.send_message.call_args_list))
+
+
 class TestBotCommandsAndScripts(unittest.TestCase):
     def test_register_bot_commands_role_based_and_fault_tolerant(self) -> None:
         import asyncio

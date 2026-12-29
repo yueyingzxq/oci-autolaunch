@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import AppConfig, InstanceConfig, resolve_ssh_public_key, validate_config
+from .oci_billing import check_trial_credit_eligibility, evaluate_trial_expiry_deadline
 from .oci_errors import ErrorAction, classify_error
 from .presets import FREE_SHAPES
 from .telegram_notifier import TelegramNotifier, _esc, format_duration
@@ -176,6 +177,7 @@ class LauncherService:
         rng_fn: Callable[[float, float], float] | None = None,
         report_tags_every: int | None = None,
         host_oci_client_factory: Callable[[str, str], Any] | None = None,
+        utc_now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.cfg = cfg
         self.oci_client = oci_client
@@ -184,6 +186,7 @@ class LauncherService:
         self._clock = clock_fn or time.monotonic
         self._rng = rng_fn or random.uniform
         self._host_oci_client_factory = host_oci_client_factory
+        self._utc_now = utc_now_fn or (lambda: datetime.now(timezone.utc))
         default_every = getattr(cfg.report, "report_every_attempts", 0) if hasattr(cfg, "report") else 0
         self._report_tags_every = (
             max(1, int(report_tags_every))
@@ -310,9 +313,38 @@ class LauncherService:
         except Exception as exc:
             logger.warning("发送辅助通知失败: %s", exc)
 
-    def _maybe_self_terminate(self, completed_instance_ids: set[str]) -> bool:
-        if not self.cfg.runtime.self_terminate_on_complete:
-            return False
+    def _resolve_host_termination_client(self) -> tuple[Any, bool] | None:
+        host_cfg_file = (self.cfg.runtime.self_terminate_oci_config_file or "").strip()
+        host_profile = (self.cfg.runtime.self_terminate_oci_profile or "DEFAULT").strip()
+        if not host_cfg_file:
+            return self.oci_client, False
+        try:
+            if self._host_oci_client_factory is not None:
+                return self._host_oci_client_factory(host_cfg_file, host_profile), True
+            from .oci_client import OciClientWrapper
+
+            return OciClientWrapper(host_cfg_file, host_profile), True
+        except Exception as exc:
+            logger.warning("初始化跨账号跳板机凭证失败: %s", exc)
+            self._send_plain_notice(
+                f"⚠️ 初始化跳板机所属账号凭证失败，已取消自动销毁: <code>{_esc(exc)}</code>\n"
+                "请手动登录跳板机所属账号控制台终结本机。"
+            )
+            return None
+
+    def _maybe_self_terminate(
+        self,
+        completed_instance_ids: set[str],
+        *,
+        trigger_reason: str = "completed",
+        trigger_summary: str = "",
+    ) -> bool:
+        if trigger_reason == "trial_expiry":
+            if not self.cfg.runtime.self_terminate_on_trial_expiry:
+                return False
+        else:
+            if not self.cfg.runtime.self_terminate_on_complete:
+                return False
 
         get_self_id = getattr(self.oci_client, "get_self_instance_id", None)
         self_id = get_self_id() if callable(get_self_id) else None
@@ -333,26 +365,10 @@ class LauncherService:
             )
             return False
 
-        host_cfg_file = (self.cfg.runtime.self_terminate_oci_config_file or "").strip()
-        host_profile = (self.cfg.runtime.self_terminate_oci_profile or "DEFAULT").strip()
-        is_cross_host = bool(host_cfg_file)
-        if is_cross_host:
-            try:
-                if self._host_oci_client_factory is not None:
-                    term_client = self._host_oci_client_factory(host_cfg_file, host_profile)
-                else:
-                    from .oci_client import OciClientWrapper
-
-                    term_client = OciClientWrapper(host_cfg_file, host_profile)
-            except Exception as exc:
-                logger.warning("初始化跨账号跳板机凭证失败，取消自动销毁: %s", exc)
-                self._send_plain_notice(
-                    f"⚠️ 初始化跳板机所属账号凭证失败，已取消自动销毁: <code>{_esc(exc)}</code>\n"
-                    "请手动登录跳板机所属账号控制台终结本机。"
-                )
-                return False
-        else:
-            term_client = self.oci_client
+        resolved = self._resolve_host_termination_client()
+        if resolved is None:
+            return False
+        term_client, is_cross_host = resolved
 
         try:
             detail = term_client.get_instance_detail(self_id)
@@ -382,13 +398,25 @@ class LauncherService:
         preserve_bv = bool(self.cfg.runtime.self_terminate_preserve_boot_volume)
         bv_text = "保留启动卷" if preserve_bv else "同时删除启动卷（停止计费）"
         cred_note = "（跨账号跳板机凭证）" if is_cross_host else ""
+        if trigger_reason == "trial_expiry":
+            title = f"⏰ <b>跳板机试用期即将到期，触发防扣费兜底自毁{cred_note}</b>"
+            extra = (
+                f"原因: {_esc(trigger_summary)}\n" if trigger_summary else ""
+            )
+            tail = f"将在 {delay} 秒后提交终结请求，避免试用期结束产生扣费。"
+        else:
+            title = f"🧹 <b>全部目标已抢机完成，即将自动销毁临时跳板机{cred_note}</b>"
+            extra = ""
+            tail = f"将在 {delay} 秒后提交终结请求（所有目标 IP/密钥已发送完毕）。"
+
         self._send_plain_notice(
-            f"🧹 <b>全部目标已抢机完成，即将自动销毁临时跳板机{cred_note}</b>\n"
+            f"{title}\n"
+            f"{extra}"
             f"实例: <code>{_esc(name)}</code>\n"
             f"规格: <code>{_esc(shape)}</code>\n"
             f"OCID: <code>{_esc(self_id)}</code>\n"
             f"启动卷处理: {bv_text}\n"
-            f"将在 {delay} 秒后提交终结请求（所有目标 IP/密钥已发送完毕）。"
+            f"{tail}"
         )
 
         if delay > 0:
@@ -407,7 +435,13 @@ class LauncherService:
             )
             return False
 
-        logger.info("已提交跳板机自毁请求: id=%s name=%s preserve_boot_volume=%s", self_id, name, preserve_bv)
+        logger.info(
+            "已提交跳板机自毁请求: reason=%s id=%s name=%s preserve_boot_volume=%s",
+            trigger_reason,
+            self_id,
+            name,
+            preserve_bv,
+        )
         self._send_plain_notice(
             "✅ <b>已提交跳板机自毁请求</b>\n"
             f"实例 <code>{_esc(name)}</code> 将在约 1 分钟内由 OCI 后台彻底释放并停止消耗赠金。"
@@ -771,8 +805,85 @@ class LauncherService:
         total_429 = 0
         consecutive_unknown = 0
         cursor = 0
+        trial_cache: dict[str, Any] = {
+            "last_checked_mono": -1e18,
+            "info": None,
+            "warn_sent": False,
+        }
+
+        def _check_trial_expiry_guard() -> tuple[bool, str]:
+            rt = self.cfg.runtime
+            if not rt.self_terminate_on_trial_expiry:
+                return False, ""
+            now_mono = self._clock()
+            now_utc = self._utc_now()
+            refresh_sec = max(1800.0, float(rt.trial_expiry_check_interval_hours) * 3600.0)
+            if (
+                trial_cache["info"] is None
+                or (now_mono - trial_cache["last_checked_mono"]) >= refresh_sec
+            ):
+                resolved = self._resolve_host_termination_client()
+                if resolved is not None:
+                    host_client, _ = resolved
+                    try:
+                        trial_cache["info"] = check_trial_credit_eligibility(
+                            host_client, now_utc=now_utc
+                        )
+                    except Exception as exc:
+                        logger.debug("刷新跳板机试用期状态失败（沿用缓存）: %s", exc)
+                trial_cache["last_checked_mono"] = now_mono
+
+            info = trial_cache["info"]
+            if not info:
+                return False, ""
+            verdict = evaluate_trial_expiry_deadline(
+                info,
+                now_utc=now_utc,
+                max_trial_days=float(rt.trial_expiry_max_days),
+                buffer_hours=float(rt.trial_expiry_buffer_hours),
+                min_credit=float(rt.trial_expiry_min_credit),
+            )
+            if verdict["should_terminate"]:
+                return True, str(verdict["reason"] or "跳板机所属账号试用期即将到期")
+            hrs = verdict.get("hours_remaining")
+            if hrs is not None and 0 < float(hrs) <= 24.0 and not trial_cache["warn_sent"]:
+                trial_cache["warn_sent"] = True
+                self._send_plain_notice(
+                    "⏳ <b>跳板机试用期防扣费提醒</b>\n"
+                    f"跳板机所属账号距离自动销毁兜底仅剩约 <b>{float(hrs):.1f}</b> 小时。\n"
+                    "若届时仍未抢完目标，服务将自动销毁本机及启动卷以免扣费。"
+                )
+            return False, ""
 
         while active_targets and not self._stop_event.is_set():
+            should_expire, expire_reason = _check_trial_expiry_guard()
+            if should_expire:
+                cur_target = active_targets[cursor % len(active_targets)]
+                cur_attempts = int(stats["target_attempts"].get(cur_target.display_name, 0))
+                logger.warning("触发跳板机试用期防扣费兜底自毁: %s", expire_reason)
+                self._report_status_tags(
+                    stats,
+                    status="STOPPED",
+                    target_name=cur_target.display_name,
+                    target_attempts=cur_attempts,
+                    done_count=len(completed_targets),
+                    total_targets=len(targets),
+                    last_status="试用期防扣费自动销毁",
+                    created_instances=_completed_specs_snapshot(),
+                    pending_targets=_pending_specs_snapshot(active_name=cur_target.display_name),
+                )
+                completed_ids = {
+                    str((e.get("instance") or {}).get("id") or "")
+                    for e in completed_targets.values()
+                    if (e.get("instance") or {}).get("id")
+                }
+                self._maybe_self_terminate(
+                    completed_ids,
+                    trigger_reason="trial_expiry",
+                    trigger_summary=expire_reason,
+                )
+                return EXIT_SUCCESS
+
             cursor %= len(active_targets)
             target = active_targets[cursor]
             idx = target_index_map[target.display_name]
