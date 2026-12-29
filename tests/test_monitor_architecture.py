@@ -1147,9 +1147,26 @@ class TestBotCommandsAndScripts(unittest.TestCase):
         self.assertEqual(calls[3][0], expected_admin)
 
     def test_deploy_scripts_use_lf_line_endings(self) -> None:
-        for script_name in ("install_bot.sh", "update_bot.sh"):
-            raw = (PROJECT_ROOT / "deploy" / script_name).read_bytes()
-            self.assertNotIn(b"\r\n", raw, f"{script_name} contains CRLF line endings")
+        deploy_dir = PROJECT_ROOT / "deploy"
+        files = sorted(list(deploy_dir.glob("*.sh")) + list(deploy_dir.glob("*.service")))
+        self.assertGreater(len(files), 0)
+        for fp in files:
+            raw = fp.read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"{fp.name} contains CRLF line endings")
+
+    def test_deploy_scripts_exclude_needrestart_and_relax_start_limit(self) -> None:
+        deploy_dir = PROJECT_ROOT / "deploy"
+        svc_text = (deploy_dir / "oci-launcher.service").read_text(encoding="utf-8")
+        self.assertIn("StartLimitIntervalSec=600", svc_text)
+        self.assertIn("StartLimitBurst=10", svc_text)
+        for name in ("quick_setup.sh", "install.sh"):
+            text = (deploy_dir / name).read_text(encoding="utf-8")
+            self.assertIn("99-oci-launcher.conf", text, name)
+            self.assertIn("override_rc", text, name)
+        for name in ("install_bot.sh", "update_bot.sh"):
+            text = (deploy_dir / name).read_text(encoding="utf-8")
+            self.assertIn("99-oci-bot.conf", text, name)
+            self.assertIn("override_rc", text, name)
 
 
 if __name__ == "__main__":

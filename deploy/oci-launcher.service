@@ -2,8 +2,8 @@
 Description=OCI Auto Launcher (Anti-Risk-Control Instance Provisioner)
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=1800
-StartLimitBurst=5
+StartLimitIntervalSec=600
+StartLimitBurst=10
 
 [Service]
 Type=simple

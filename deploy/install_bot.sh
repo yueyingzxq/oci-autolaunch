@@ -114,6 +114,11 @@ sed \
 
 sudo cp "${TMP_SERVICE}" "${SERVICE_TARGET}"
 rm -f "${TMP_SERVICE}"
+# Prevent Ubuntu unattended-upgrades / needrestart from repeatedly restarting oci-bot
+if [ -d /etc/needrestart ] || command -v needrestart >/dev/null 2>&1; then
+  sudo mkdir -p /etc/needrestart/conf.d
+  echo '$nrconf{override_rc}{qr/^oci-bot\.service$/} = 0;' | sudo tee /etc/needrestart/conf.d/99-oci-bot.conf >/dev/null
+fi
 sudo systemctl daemon-reload
 
 if sudo systemctl is-active --quiet oci-bot; then
