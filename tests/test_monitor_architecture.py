@@ -807,7 +807,16 @@ class TestRoundRobinMultiTarget(unittest.TestCase):
                 self.assertGreaterEqual(sleeps[2], 75.0)
                 self.assertLessEqual(sleeps[2], 115.0)
 
-                # Verify StatusReportServer preserves attempts in pending_targets and Bot card renders it
+                # Verify explicit arm_attempts / amd_attempts recorded during round-robin run
+                live_node = store.get_node(1003, "rr-acct")
+                self.assertEqual(live_node["arm_attempts"], 3)
+                self.assertEqual(live_node["amd_attempts"], 2)
+                live_card = bot._format_node_card(live_node, detailed=True)
+                self.assertIn("ARM <b>3</b> 次 / AMD <b>2</b> 次", live_card)
+                self.assertIn("共 3 次", live_card)
+                self.assertIn("共 2 次", live_card)
+
+                # Verify StatusReportServer derives arm/amd counts for older jump hosts omitting top-level fields
                 req = urllib.request.Request(
                     f"{base}/api/report",
                     data=json.dumps(
@@ -828,7 +837,10 @@ class TestRoundRobinMultiTarget(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                 node = store.get_node(1003, "rr-acct")
+                self.assertEqual(node["arm_attempts"], 3)
+                self.assertEqual(node["amd_attempts"], 2)
                 card = bot._format_node_card(node, detailed=True)
+                self.assertIn("ARM <b>3</b> 次 / AMD <b>2</b> 次", card)
                 self.assertIn("已试 3 次", card)
                 self.assertIn("已试 2 次", card)
             finally:

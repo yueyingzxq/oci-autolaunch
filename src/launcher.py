@@ -143,7 +143,7 @@ def _serialize_target_spec(
 
 
 def _serialize_completed_instance(
-    target: InstanceConfig, info: dict[str, Any]
+    target: InstanceConfig, info: dict[str, Any], attempts: int = 0
 ) -> dict[str, Any]:
     return {
         "id": str(info.get("id", "")),
@@ -159,6 +159,7 @@ def _serialize_completed_instance(
         ),
         "public_ip": str(info.get("public_ip") or ""),
         "lifecycle_state": str(info.get("lifecycle_state") or ""),
+        "attempts": int(attempts),
     }
 
 
@@ -462,6 +463,16 @@ class LauncherService:
             completed_list = list(
                 stats.get("completed_targets") or stats.get("created_instances") or []
             )
+            arm_attempts = 0
+            amd_attempts = 0
+            tgt_map = stats.get("target_attempts") or {}
+            for t in self.cfg.effective_targets():
+                cnt = int(tgt_map.get(t.display_name, 0) or 0)
+                sh = str(t.shape or "").upper()
+                if ".A1." in sh or ".A2." in sh or "ARM" in sh:
+                    arm_attempts += cnt
+                elif sh:
+                    amd_attempts += cnt
             node_name = getattr(rep, "node_name", "") or getattr(rep, "runner_name", "")
             payload = {
                 "node_name": node_name,
@@ -471,6 +482,8 @@ class LauncherService:
                 "current_target": target_name,
                 "total_attempts": stats["total_attempts"],
                 "target_attempts": target_attempts,
+                "arm_attempts": arm_attempts,
+                "amd_attempts": amd_attempts,
                 "rate_limit_hits": stats["total_429"],
                 "done_progress": f"{done_count}/{total_targets}",
                 "last_status": last_status[:200],
@@ -602,7 +615,8 @@ class LauncherService:
             for name, entry in completed_targets.items():
                 inst_dict = entry.get("instance") or {}
                 tgt_obj = targets_by_name.get(name, targets[0])
-                snaps.append(_serialize_completed_instance(tgt_obj, inst_dict))
+                cnt = int(stats["target_attempts"].get(name, 0) or entry.get("attempts", 0) or 0)
+                snaps.append(_serialize_completed_instance(tgt_obj, inst_dict, attempts=cnt))
             return snaps
 
         def _pending_specs_snapshot(active_name: str = "") -> list[dict[str, Any]]:
@@ -1004,7 +1018,9 @@ class LauncherService:
                     target_index=1,
                     total_targets=1,
                 )
-                summary_list = [_serialize_completed_instance(target, merged_for_disk)]
+                summary_list = [
+                    _serialize_completed_instance(target, merged_for_disk, attempts=attempts)
+                ]
                 self._report_status_tags(
                     stats,
                     status="COMPLETED",

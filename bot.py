@@ -139,6 +139,25 @@ def _format_spec_brief(item: dict[str, Any]) -> str:
     return f"{label} ({'/'.join(parts)})" if parts else label
 
 
+def _extract_arch_attempts(node: dict[str, Any]) -> tuple[int, int]:
+    """Return (arm_attempts, amd_attempts), falling back to item-level breakdown."""
+    arm_raw = node.get("arm_attempts")
+    amd_raw = node.get("amd_attempts")
+    arm_att = int(arm_raw or 0)
+    amd_att = int(amd_raw or 0)
+    if arm_att == 0 and amd_att == 0 and arm_raw is None and amd_raw is None:
+        for item in list(node.get("completed_targets") or []) + list(
+            node.get("pending_targets") or []
+        ):
+            cnt = int(item.get("attempts", 0) or 0)
+            sh = str(item.get("shape", "") or "").upper()
+            if ".A1." in sh or ".A2." in sh or "ARM" in sh:
+                arm_att += cnt
+            elif sh:
+                amd_att += cnt
+    return arm_att, amd_att
+
+
 def _format_node_card(
     node: dict[str, Any],
     detailed: bool = False,
@@ -186,9 +205,15 @@ def _format_node_card(
         if cur_tgt:
             prog = f" | 进度: {done}" if done else ""
             lines.append(f"• 当前目标: <code>{_esc(cur_tgt)}</code>{prog}")
-        lines.append(
-            f"• 累计抢机: <b>{total_att}</b> 次（当前目标 {tgt_att} 次）| 429: {hits_429} 次"
-        )
+        arm_att, amd_att = _extract_arch_attempts(node)
+        if arm_att > 0 or amd_att > 0:
+            lines.append(
+                f"• 累计抢机: <b>{total_att}</b> 次（ARM <b>{arm_att}</b> 次 / AMD <b>{amd_att}</b> 次）| 429: {hits_429} 次"
+            )
+        else:
+            lines.append(
+                f"• 累计抢机: <b>{total_att}</b> 次（当前目标 {tgt_att} 次）| 429: {hits_429} 次"
+            )
         time_parts: list[str] = []
         if uptime_sec is not None:
             time_parts.append(f"已运行 {format_duration(uptime_sec)}")
@@ -210,9 +235,11 @@ def _format_node_card(
         lines.append(f"  ✅ 已完成 ({len(completed_list)}):")
         for ci in completed_list:
             spec = _format_spec_brief(ci)
+            att = int(ci.get("attempts", 0) or 0)
+            att_part = f" · 共 {att} 次" if att > 0 else ""
             ip_part = f" | IP: <code>{_esc(ci['public_ip'])}</code>" if ci.get("public_ip") else ""
             lines.append(
-                f"    • <code>{_esc(ci.get('display_name'))}</code> — {_esc(spec)}{ip_part}"
+                f"    • <code>{_esc(ci.get('display_name'))}</code> — {_esc(spec)}{att_part}{ip_part}"
             )
     if pending_list:
         lines.append(f"  ⏳ 未完成 ({len(pending_list)}):")
@@ -598,12 +625,19 @@ def run_bot(config_path: str) -> int:
             await target.reply_text("你还没有创建任何抢机节点，点击 /new_node 新建。")
             return
         total_attempts = sum(int(n.get("total_attempts", 0) or 0) for n in nodes)
+        total_arm = sum(_extract_arch_attempts(n)[0] for n in nodes)
+        total_amd = sum(_extract_arch_attempts(n)[1] for n in nodes)
+        arch_summary = (
+            f"：ARM {total_arm} / AMD {total_amd}"
+            if (total_arm > 0 or total_amd > 0)
+            else ""
+        )
         cards = [
             _format_node_card(n, detailed=False, offline_minutes=offline_minutes)
             for n in nodes
         ]
         header = (
-            f"📊 <b>我的抢机节点汇总</b>（共 {len(nodes)} 个 | 累计 {total_attempts} 次）\n"
+            f"📊 <b>我的抢机节点汇总</b>（共 {len(nodes)} 个 | 累计 {total_attempts} 次{arch_summary}）\n"
             "🔒 <i>零信任纯监控 · Bot 0 次触达 OCI</i>\n"
         )
         kb = [[InlineKeyboardButton("🔄 刷新全部", callback_data="st_all")]]

@@ -50,6 +50,7 @@ def _sanitize_report(raw: dict[str, Any]) -> dict[str, Any]:
                             "boot_volume_size_in_gbs": _int(item.get("boot_volume_size_in_gbs")),
                             "public_ip": str(item.get("public_ip", "") or "")[:64],
                             "lifecycle_state": str(item.get("lifecycle_state", ""))[:32],
+                            "attempts": _int(item.get("attempts")),
                         }
                     )
         return out
@@ -79,11 +80,24 @@ def _sanitize_report(raw: dict[str, Any]) -> dict[str, Any]:
     )
     pending_clean = _clean_pending(raw.get("pending_targets"))
 
+    arm_attempts = _int(raw.get("arm_attempts"))
+    amd_attempts = _int(raw.get("amd_attempts"))
+    if raw.get("arm_attempts") is None and raw.get("amd_attempts") is None:
+        for item in completed_clean + pending_clean:
+            cnt = _int(item.get("attempts"))
+            sh = str(item.get("shape", "") or "").upper()
+            if ".A1." in sh or ".A2." in sh or "ARM" in sh:
+                arm_attempts += cnt
+            elif sh:
+                amd_attempts += cnt
+
     return {
         "status": str(raw.get("status", "RUNNING"))[:32].upper(),
         "current_target": str(raw.get("current_target", ""))[:128],
         "total_attempts": _int(raw.get("total_attempts")),
         "target_attempts": _int(raw.get("target_attempts")),
+        "arm_attempts": arm_attempts,
+        "amd_attempts": amd_attempts,
         "rate_limit_hits": _int(raw.get("rate_limit_hits")),
         "done_progress": str(raw.get("done_progress", ""))[:32],
         "last_status": str(raw.get("last_status", ""))[:200],
