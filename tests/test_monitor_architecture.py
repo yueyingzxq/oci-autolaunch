@@ -247,11 +247,12 @@ class TestOciBillingAndAuthUtils(unittest.TestCase):
         self.assertEqual(parsed["region"], "ap-tokyo-1")
         self.assertNotIn("key_file", parsed)
 
-    def test_read_multiline_config_stops_on_single_blank_and_ignores_key_file(self) -> None:
+    def test_read_multiline_config_auto_stops_on_key_file_or_single_blank(self) -> None:
         from unittest.mock import patch
         from setup_wizard import _read_multiline_config
 
-        inputs = iter(
+        # Case 1: stops immediately after key_file= once all 4 required keys are seen (no blank line needed)
+        inputs_with_key_file = iter(
             [
                 "",
                 "[DEFAULT]",
@@ -260,16 +261,48 @@ class TestOciBillingAndAuthUtils(unittest.TestCase):
                 "tenancy=ocid1.tenancy.oc1..faketenancy",
                 "region=ap-singapore-1",
                 "key_file=<path to your private keyfile> # TODO",
-                "",
                 "should_not_be_read=1",
             ]
         )
-        with patch("builtins.input", side_effect=lambda: next(inputs)):
+        with patch("builtins.input", side_effect=lambda: next(inputs_with_key_file)):
             raw = _read_multiline_config()
         parsed = parse_oci_config_text(raw)
         self.assertEqual(parsed["region"], "ap-singapore-1")
         self.assertNotIn("key_file", parsed)
-        self.assertNotIn("should_not_be_read", parsed)
+        self.assertNotIn("should_not_be_read", raw)
+
+        # Case 2: still stops cleanly on a single blank line when key_file= is omitted
+        inputs_without_key_file = iter(
+            [
+                "[DEFAULT]",
+                "user=ocid1.user.oc1..fakeuser",
+                "fingerprint=aa:bb:cc:dd",
+                "tenancy=ocid1.tenancy.oc1..faketenancy",
+                "region=ap-tokyo-1",
+                "",
+                "should_not_be_read=2",
+            ]
+        )
+        with patch("builtins.input", side_effect=lambda: next(inputs_without_key_file)):
+            raw2 = _read_multiline_config()
+        parsed2 = parse_oci_config_text(raw2)
+        self.assertEqual(parsed2["region"], "ap-tokyo-1")
+        self.assertNotIn("should_not_be_read", raw2)
+
+    def test_read_pem_text_auto_stops_on_end_marker(self) -> None:
+        from unittest.mock import patch
+        from setup_wizard import _read_pem_text
+
+        for begin, end in (
+            ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+            ("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"),
+        ):
+            inputs = iter([begin, "MIIFakeBody==", end, "SHOULD_NOT_BE_READ"])
+            with patch("builtins.input", side_effect=lambda: next(inputs)):
+                pem_text = _read_pem_text()
+            self.assertIn(begin, pem_text)
+            self.assertIn(end, pem_text)
+            self.assertNotIn("SHOULD_NOT_BE_READ", pem_text)
 
     def test_billing_credit_and_30d_fallback(self) -> None:
         now = datetime(2026, 12, 29, tzinfo=timezone.utc)

@@ -13,7 +13,11 @@ from typing import Any, Sequence
 
 import yaml
 
-from src.oci_auth_utils import parse_oci_config_text, verify_pem_matches_fingerprint
+from src.oci_auth_utils import (
+    REQUIRED_OCI_KEYS,
+    parse_oci_config_text,
+    verify_pem_matches_fingerprint,
+)
 from src.oci_billing import check_trial_credit_eligibility
 from src.oci_client import OciClientWrapper
 from src.oci_network import ensure_public_network_ready
@@ -129,26 +133,64 @@ def _check_bot_health(bot_url: str) -> bool:
         return False
 
 
+def _flush_stdin_tty() -> None:
+    if os.name == "nt" or not sys.stdin.isatty():
+        return
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def _drain_trailing_tty_lines(timeout_seconds: float = 0.12) -> None:
+    """Drain any immediately buffered trailing lines (e.g. blank line or OCI_API_KEY)."""
+    if os.name == "nt" or not sys.stdin.isatty():
+        return
+    try:
+        import select
+
+        while True:
+            ready, _, _ = select.select([sys.stdin], [], [], timeout_seconds)
+            if not ready:
+                break
+            chunk = sys.stdin.readline()
+            if not chunk:
+                break
+    except Exception:
+        pass
+
+
 def _read_multiline_config() -> str:
-    print("\n请直接粘贴 OCI 控制台复制的 [DEFAULT] 配置原文（无需删除 key_file=... # TODO，程序会自动替换），")
-    print("粘贴完成后按一次回车（空行）结束:")
+    print("\n请直接粘贴 OCI 控制台复制的 [DEFAULT] 配置原文（无需删除 key_file=... # TODO，程序会自动识别结束并替换）：")
+    print("（若粘贴后未自动进入下一步，按一次回车即可）")
     lines: list[str] = []
+    seen_keys: set[str] = set()
     while True:
         try:
             line = input()
         except EOFError:
             break
-        if not line.strip():
+        stripped = line.strip()
+        if not stripped:
             if lines:
                 break
             continue
         lines.append(line)
+        if "=" in stripped:
+            key = stripped.split("=", 1)[0].strip().lower()
+            if key:
+                seen_keys.add(key)
+            if key == "key_file" and all(req in seen_keys for req in REQUIRED_OCI_KEYS):
+                _drain_trailing_tty_lines()
+                break
     return "\n".join(lines).strip()
 
 
 def _read_pem_text() -> str:
-    print("\n请粘贴 OCI API 私钥 (.pem) 全文（包含 BEGIN PRIVATE KEY 到 END PRIVATE KEY），")
-    print("粘贴完成后按回车结束:")
+    print("\n请粘贴 OCI API 私钥 (.pem) 全文（包含 BEGIN PRIVATE KEY 到 END PRIVATE KEY）：")
+    print("（若粘贴后未自动进入下一步，按一次回车即可）")
     lines: list[str] = []
     while True:
         try:
@@ -164,8 +206,8 @@ def _read_pem_text() -> str:
         if stripped == "OCI_API_KEY":
             break
         if stripped.startswith("-----END ") and "PRIVATE KEY-----" in stripped:
-            # Some OCI PEMs have a trailing OCI_API_KEY line; wait for blank or that line
-            continue
+            _drain_trailing_tty_lines()
+            break
     return "\n".join(lines).strip() + "\n"
 
 
@@ -329,6 +371,7 @@ def run_wizard(args: argparse.Namespace) -> int:
     else:
         print("  当前无 Always Free 实例。")
 
+    _flush_stdin_tty()
     preset_key = _prompt_preset()
     preset = PRESETS[preset_key]
     effective_targets, skipped = compute_remaining_targets(preset.targets, existing_free)
