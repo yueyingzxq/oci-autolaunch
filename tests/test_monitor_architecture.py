@@ -232,8 +232,44 @@ class TestOciBillingAndAuthUtils(unittest.TestCase):
         pem, fp = _generate_test_rsa_pem_and_fp()
         self.assertTrue(verify_pem_matches_fingerprint(pem, fp))
         self.assertFalse(verify_pem_matches_fingerprint(pem, "00:11:22"))
-        cfg = f"[DEFAULT]\nuser=u\nfingerprint={fp}\ntenancy=t\nregion=ap-tokyo-1\nkey_file=<TODO>\n"
-        self.assertEqual(parse_oci_config_text(cfg)["region"], "ap-tokyo-1")
+        cfg = (
+            "[DEFAULT]\n"
+            "user=ocid1.user.oc1..fakeuser\n"
+            f"fingerprint={fp}\n"
+            "tenancy=ocid1.tenancy.oc1..faketenancy\n"
+            "region=ap-tokyo-1\n"
+            "key_file=<path to your private keyfile> # TODO\n"
+        )
+        parsed = parse_oci_config_text(cfg)
+        self.assertEqual(parsed["user"], "ocid1.user.oc1..fakeuser")
+        self.assertEqual(parsed["fingerprint"], fp)
+        self.assertEqual(parsed["tenancy"], "ocid1.tenancy.oc1..faketenancy")
+        self.assertEqual(parsed["region"], "ap-tokyo-1")
+        self.assertNotIn("key_file", parsed)
+
+    def test_read_multiline_config_stops_on_single_blank_and_ignores_key_file(self) -> None:
+        from unittest.mock import patch
+        from setup_wizard import _read_multiline_config
+
+        inputs = iter(
+            [
+                "",
+                "[DEFAULT]",
+                "user=ocid1.user.oc1..fakeuser",
+                "fingerprint=aa:bb:cc:dd",
+                "tenancy=ocid1.tenancy.oc1..faketenancy",
+                "region=ap-singapore-1",
+                "key_file=<path to your private keyfile> # TODO",
+                "",
+                "should_not_be_read=1",
+            ]
+        )
+        with patch("builtins.input", side_effect=lambda: next(inputs)):
+            raw = _read_multiline_config()
+        parsed = parse_oci_config_text(raw)
+        self.assertEqual(parsed["region"], "ap-singapore-1")
+        self.assertNotIn("key_file", parsed)
+        self.assertNotIn("should_not_be_read", parsed)
 
     def test_billing_credit_and_30d_fallback(self) -> None:
         now = datetime(2026, 12, 29, tzinfo=timezone.utc)

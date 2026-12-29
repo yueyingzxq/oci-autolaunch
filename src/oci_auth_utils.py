@@ -27,6 +27,8 @@ def parse_oci_config_text(text: str) -> dict[str, str]:
             k, v = line.split("=", 1)
             k = k.strip().lower()
             v = v.strip()
+            if k == "key_file":
+                continue
             if "#" in v:
                 v = v.split("#", 1)[0].strip()
             if k:

@@ -123,10 +123,9 @@ def _check_bot_health(bot_url: str) -> bool:
 
 
 def _read_multiline_config() -> str:
-    print("\n请粘贴 OCI 控制台生成的 [DEFAULT] 配置文本（包含 user / fingerprint / tenancy / region），")
-    print("粘贴完成后连按两次回车结束:")
+    print("\n请直接粘贴 OCI 控制台复制的 [DEFAULT] 配置原文（无需删除 key_file=... # TODO，程序会自动替换），")
+    print("粘贴完成后按一次回车（空行）结束:")
     lines: list[str] = []
-    empty_seen = False
     while True:
         try:
             line = input()
@@ -134,14 +133,9 @@ def _read_multiline_config() -> str:
             break
         if not line.strip():
             if lines:
-                if empty_seen:
-                    break
-                empty_seen = True
-                continue
+                break
             continue
-        empty_seen = False
         lines.append(line)
-        # Auto-stop once user has entered the standard 5 lines? Keep waiting for blank line for safety.
     return "\n".join(lines).strip()
 
 
