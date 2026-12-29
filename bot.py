@@ -219,9 +219,11 @@ def _format_node_card(
         for pi in pending_list:
             spec = _format_spec_brief(pi)
             marker = "▶ " if pi.get("active") else ""
+            att = int(pi.get("attempts", 0) or 0)
+            att_part = f" · 已试 {att} 次" if att > 0 else ""
             tag = " [抢机中]" if pi.get("active") else ""
             lines.append(
-                f"    • {marker}<code>{_esc(pi.get('display_name'))}</code> — {_esc(spec)}{tag}"
+                f"    • {marker}<code>{_esc(pi.get('display_name'))}</code> — {_esc(spec)}{att_part}{tag}"
             )
     return "\n".join(lines)
 

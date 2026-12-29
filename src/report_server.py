@@ -67,6 +67,7 @@ def _sanitize_report(raw: dict[str, Any]) -> dict[str, Any]:
                             "memory_in_gbs": _float(item.get("memory_in_gbs")),
                             "boot_volume_size_in_gbs": _int(item.get("boot_volume_size_in_gbs")),
                             "active": bool(item.get("active", False)),
+                            "attempts": _int(item.get("attempts")),
                         }
                     )
         return out

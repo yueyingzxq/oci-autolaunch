@@ -631,6 +631,210 @@ class TestSetupWizardHelpers(unittest.TestCase):
                 srv.stop()
 
 
+class TestRoundRobinMultiTarget(unittest.TestCase):
+    def _build_cfg(self, tmp: str, bot_url: str = "", token: str = "") -> AppConfig:
+        arm = InstanceConfig(
+            display_name="oci-arm-free",
+            compartment_id="ocid1.tenancy..t",
+            availability_domains=["AD-1"],
+            subnet_id="ocid1.subnet..s",
+            image_id="ocid1.image..arm",
+            shape=ARM_SHAPE,
+            ocpus=4,
+            memory_in_gbs=24,
+            boot_volume_size_in_gbs=150,
+            ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+            login_mode="ssh_key",
+        )
+        amd = InstanceConfig(
+            display_name="oci-amd-free",
+            compartment_id="ocid1.tenancy..t",
+            availability_domains=["AD-1"],
+            subnet_id="ocid1.subnet..s",
+            image_id="ocid1.image..amd",
+            shape=AMD_FREE_SHAPE,
+            ocpus=1,
+            memory_in_gbs=1,
+            boot_volume_size_in_gbs=50,
+            ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+            login_mode="ssh_key",
+        )
+        return AppConfig(
+            account_label="rr-acct",
+            instance=arm,
+            targets=[arm, amd],
+            rate_limit=RateLimitConfig(
+                min_interval_seconds=75,
+                max_interval_seconds=115,
+                too_many_requests_base_backoff_seconds=300,
+                too_many_requests_max_backoff_seconds=3600,
+                heartbeat_interval_hours=24,
+            ),
+            telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+            report=ReportConfig(
+                bot_url=bot_url,
+                token=token,
+                node_name="rr-acct",
+                enable_oci_tags=False,
+            ),
+            runtime=RuntimeConfig(
+                state_dir=str(Path(tmp) / "state"),
+                log_file=str(Path(tmp) / "logs" / "launcher.log"),
+            ),
+        )
+
+    def test_round_robin_alternates_with_conservative_interval_and_removes_completed(self) -> None:
+        launch_order: list[str] = []
+        sleeps: list[float] = []
+        seq = [
+            FakeCapErr(),
+            FakeCapErr(),
+            FakeCapErr(),
+            {"id": "ocid1.inst..amd1", "display_name": "oci-amd-free", "availability_domain": "AD-1", "shape": AMD_FREE_SHAPE, "lifecycle_state": "PROVISIONING"},
+            FakeCapErr(),
+            {"id": "ocid1.inst..arm1", "display_name": "oci-arm-free", "availability_domain": "AD-1", "shape": ARM_SHAPE, "lifecycle_state": "PROVISIONING"},
+        ]
+
+        def _fake_launch(target, ad, ssh_key):
+            launch_order.append(target.display_name)
+            item = seq.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._build_cfg(tmp)
+            oci_client = MagicMock()
+            oci_client.preflight_check.return_value = (["AD-1"], [])
+            oci_client.find_existing_instance.return_value = None
+            oci_client.launch_instance.side_effect = _fake_launch
+            oci_client.wait_and_get_instance_ips.return_value = {
+                "lifecycle_state": "RUNNING",
+                "public_ip": "198.51.100.10",
+                "private_ip": "10.0.0.10",
+            }
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=oci_client,
+                notifier=notifier,
+                sleep_fn=sleeps.append,
+                clock_fn=lambda: 100.0,
+            )
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+
+            # Exact alternation until AMD succeeds, then 100% focus on ARM
+            self.assertEqual(
+                launch_order,
+                [
+                    "oci-arm-free",
+                    "oci-amd-free",
+                    "oci-arm-free",
+                    "oci-amd-free",
+                    "oci-arm-free",
+                    "oci-arm-free",
+                ],
+            )
+            # Capacity retries (0, 1, 2, 4) strictly within 75~115s; index 3 is post-AMD switch sleep (<=30s)
+            for idx in (0, 1, 2, 4):
+                self.assertGreaterEqual(sleeps[idx], 75.0)
+                self.assertLessEqual(sleeps[idx], 115.0)
+            self.assertEqual(sleeps[3], 30.0)
+            self.assertEqual(notifier.notify_success.call_count, 2)
+            notifier.notify_all_completed.assert_called_once()
+
+            completed_json = json.loads((Path(tmp) / "state" / "completed.json").read_text(encoding="utf-8"))
+            self.assertTrue(completed_json["all_completed"])
+            self.assertEqual(set(completed_json["completed_targets"].keys()), {"oci-arm-free", "oci-amd-free"})
+
+    def test_round_robin_shares_account_level_429_backoff_and_reports_pending_attempts(self) -> None:
+        class Fake429(Exception):
+            status = 429
+            code = "TooManyRequests"
+            message = "Rate limit exceeded"
+
+        launch_order: list[str] = []
+        sleeps: list[float] = []
+        seq = [
+            Fake429(),  # ARM -> consecutive_429 = 1 -> >=300s
+            Fake429(),  # AMD -> consecutive_429 = 2 -> >=600s (shared across targets!)
+            FakeCapErr(),  # ARM -> resets consecutive_429
+            {"id": "ocid1.inst..amd2", "display_name": "oci-amd-free", "availability_domain": "AD-1", "shape": AMD_FREE_SHAPE, "lifecycle_state": "PROVISIONING"},
+            {"id": "ocid1.inst..arm2", "display_name": "oci-arm-free", "availability_domain": "AD-1", "shape": ARM_SHAPE, "lifecycle_state": "PROVISIONING"},
+        ]
+
+        def _fake_launch(target, ad, ssh_key):
+            launch_order.append(target.display_name)
+            item = seq.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token = "tok_rr_report_123456"
+            store = NodeStore(Path(tmp) / "bot_data")
+            store.create_node(1003, "rr-acct", token)
+            srv = StatusReportServer(store=store, host="127.0.0.1", port=0)
+            srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.actual_port}"
+                cfg = self._build_cfg(tmp, bot_url=base, token=token)
+                oci_client = MagicMock()
+                oci_client.preflight_check.return_value = (["AD-1"], [])
+                oci_client.find_existing_instance.return_value = None
+                oci_client.launch_instance.side_effect = _fake_launch
+                oci_client.wait_and_get_instance_ips.return_value = {
+                    "lifecycle_state": "RUNNING",
+                    "public_ip": "198.51.100.11",
+                    "private_ip": "10.0.0.11",
+                }
+                notifier = MagicMock()
+                svc = LauncherService(
+                    cfg=cfg,
+                    oci_client=oci_client,
+                    notifier=notifier,
+                    sleep_fn=sleeps.append,
+                    clock_fn=lambda: 100.0,
+                )
+                self.assertEqual(svc.run(), EXIT_SUCCESS)
+
+                self.assertEqual(
+                    launch_order,
+                    ["oci-arm-free", "oci-amd-free", "oci-arm-free", "oci-amd-free", "oci-arm-free"],
+                )
+                self.assertGreaterEqual(sleeps[0], 300.0)
+                self.assertGreaterEqual(sleeps[1], 600.0)
+                self.assertGreaterEqual(sleeps[2], 75.0)
+                self.assertLessEqual(sleeps[2], 115.0)
+
+                # Verify StatusReportServer preserves attempts in pending_targets and Bot card renders it
+                req = urllib.request.Request(
+                    f"{base}/api/report",
+                    data=json.dumps(
+                        {
+                            "status": "RUNNING",
+                            "current_target": "oci-arm-free",
+                            "total_attempts": 5,
+                            "target_attempts": 3,
+                            "pending_targets": [
+                                {"display_name": "oci-arm-free", "shape": ARM_SHAPE, "ocpus": 4, "memory_in_gbs": 24, "boot_volume_size_in_gbs": 150, "active": True, "attempts": 3},
+                                {"display_name": "oci-amd-free", "shape": AMD_FREE_SHAPE, "ocpus": 1, "memory_in_gbs": 1, "boot_volume_size_in_gbs": 50, "active": False, "attempts": 2},
+                            ],
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                node = store.get_node(1003, "rr-acct")
+                card = bot._format_node_card(node, detailed=True)
+                self.assertIn("已试 3 次", card)
+                self.assertIn("已试 2 次", card)
+            finally:
+                srv.stop()
+
+
 class TestBotCommandsAndScripts(unittest.TestCase):
     def test_register_bot_commands_role_based_and_fault_tolerant(self) -> None:
         import asyncio

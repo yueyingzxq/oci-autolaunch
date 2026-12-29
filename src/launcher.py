@@ -127,7 +127,9 @@ def _load_completed_state(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _serialize_target_spec(target: InstanceConfig, active: bool = False) -> dict[str, Any]:
+def _serialize_target_spec(
+    target: InstanceConfig, active: bool = False, attempts: int = 0
+) -> dict[str, Any]:
     return {
         "display_name": target.display_name,
         "shape": target.shape,
@@ -135,6 +137,7 @@ def _serialize_target_spec(target: InstanceConfig, active: bool = False) -> dict
         "memory_in_gbs": float(target.memory_in_gbs),
         "boot_volume_size_in_gbs": int(target.boot_volume_size_in_gbs),
         "active": bool(active),
+        "attempts": int(attempts),
     }
 
 
@@ -159,7 +162,7 @@ def _serialize_completed_instance(
 
 
 class LauncherService:
-    """Anti-risk-control OCI instance auto-launcher service (single or sequential multi-target)."""
+    """Anti-risk-control OCI instance auto-launcher service (single or round-robin multi-target)."""
 
     def __init__(
         self,
@@ -494,14 +497,13 @@ class LauncherService:
             )
             return EXIT_SUCCESS
 
-        # 4. Run sequential target queue
+        # 4. Pre-check existing active instances across pending targets, then run round-robin loop
         rl = self.cfg.rate_limit
         start_time = self._clock()
         last_heartbeat = start_time
-        started_notified = False
         stats = self._load_stats()
-        done_count = len(completed_targets)
         targets_by_name = {t.display_name: t for t in targets}
+        target_index_map = {t.display_name: i for i, t in enumerate(targets, start=1)}
 
         def _completed_specs_snapshot() -> list[dict[str, Any]]:
             snaps: list[dict[str, Any]] = []
@@ -513,7 +515,11 @@ class LauncherService:
 
         def _pending_specs_snapshot(active_name: str = "") -> list[dict[str, Any]]:
             return [
-                _serialize_target_spec(t, active=(t.display_name == active_name))
+                _serialize_target_spec(
+                    t,
+                    active=(t.display_name == active_name),
+                    attempts=int(stats["target_attempts"].get(t.display_name, 0)),
+                )
                 for t in targets
                 if t.display_name not in completed_targets
             ]
@@ -532,7 +538,6 @@ class LauncherService:
                 logger.info("收到停止信号，已安全退出。")
                 return EXIT_SUCCESS
 
-            # Existing active instance check
             if self.cfg.runtime.stop_if_instance_exists:
                 try:
                     existing = self.oci_client.find_existing_instance(
@@ -588,72 +593,104 @@ class LauncherService:
                     self.notifier.notify_already_exists(
                         merged, account_label=self.cfg.account_label
                     )
-                    continue
 
-            if not started_notified:
-                logger.info(
-                    "抢机服务启动: targets=%d ads=%s interval=%d~%ds",
-                    len(pending_targets),
-                    ads,
-                    rl.min_interval_seconds,
-                    rl.max_interval_seconds,
+        active_targets = [t for t in targets if t.display_name not in completed_targets]
+        if not active_targets:
+            if is_multi:
+                _atomic_write_json(
+                    self.completed_path,
+                    {
+                        "all_completed": True,
+                        "completed_targets": completed_targets,
+                    },
                 )
-                if is_multi:
-                    self.notifier.notify_started(self.cfg, ads, targets=pending_targets)
-                else:
-                    self.notifier.notify_started(self.cfg, ads)
-                started_notified = True
+                self.notifier.notify_all_completed(
+                    list(completed_targets.values()), account_label=self.cfg.account_label
+                )
+            return EXIT_SUCCESS
 
-            # Use target-specific ADs if provided
+        mode_label = "轮询交替" if len(active_targets) > 1 else "单目标"
+        logger.info(
+            "抢机服务启动: mode=%s targets=%d ads=%s interval=%d~%ds",
+            mode_label,
+            len(active_targets),
+            ads,
+            rl.min_interval_seconds,
+            rl.max_interval_seconds,
+        )
+        if is_multi:
+            self.notifier.notify_started(self.cfg, ads, targets=active_targets)
+        else:
+            self.notifier.notify_started(self.cfg, ads)
+
+        first_target = active_targets[0]
+        last_status = "启动中"
+        self._report_status_tags(
+            stats,
+            status="RUNNING",
+            target_name=first_target.display_name,
+            target_attempts=int(stats["target_attempts"].get(first_target.display_name, 0)),
+            done_count=len(completed_targets),
+            total_targets=len(targets),
+            last_status=last_status,
+            created_instances=_completed_specs_snapshot(),
+            pending_targets=_pending_specs_snapshot(active_name=first_target.display_name),
+        )
+
+        consecutive_429 = 0
+        total_429 = 0
+        consecutive_unknown = 0
+        cursor = 0
+
+        while active_targets and not self._stop_event.is_set():
+            cursor %= len(active_targets)
+            target = active_targets[cursor]
+            idx = target_index_map[target.display_name]
             target_ads = list(target.availability_domains) if target.availability_domains else ads
             ssh_key = ssh_keys[target.display_name]
-            attempts = int(stats["target_attempts"].get(target.display_name, 0))
-            consecutive_429 = 0
-            total_429 = 0
-            consecutive_unknown = 0
-            last_status = "启动中"
-            self._report_status_tags(
-                stats,
-                status="RUNNING",
-                target_name=target.display_name,
-                target_attempts=attempts,
-                done_count=len(completed_targets),
-                total_targets=len(targets),
-                last_status=last_status,
-                created_instances=_completed_specs_snapshot(),
-                pending_targets=_pending_specs_snapshot(active_name=target.display_name),
-            )
-
+            prev_attempts = int(stats["target_attempts"].get(target.display_name, 0))
+            ad = target_ads[prev_attempts % len(target_ads)]
+            attempts = prev_attempts + 1
+            stats["total_attempts"] += 1
+            stats["target_attempts"][target.display_name] = attempts
             # Legacy single-target passes AppConfig to launch_instance; multi-target passes InstanceConfig
             launch_arg: Any = target if is_multi else self.cfg
 
-            while not self._stop_event.is_set():
-                ad = target_ads[attempts % len(target_ads)]
-                attempts += 1
-                stats["total_attempts"] += 1
-                stats["target_attempts"][target.display_name] = attempts
-                logger.info(
-                    "[%d/%d %s | 第 %d 次] 尝试创建实例 (%s)...",
-                    idx,
-                    len(targets),
-                    target.display_name,
-                    attempts,
-                    ad,
-                )
+            logger.info(
+                "[%d/%d %s | 本目标第 %d 次 | 累计第 %d 次] 尝试创建实例 (%s)...",
+                idx,
+                len(targets),
+                target.display_name,
+                attempts,
+                stats["total_attempts"],
+                ad,
+            )
 
-                try:
-                    created = self.oci_client.launch_instance(launch_arg, ad, ssh_key)
-                except Exception as exc:
-                    classified = classify_error(exc)
-                    last_status = f"{classified.reason} ({classified.status}/{classified.code})"
-                    sleep_seconds = 0.0
+            try:
+                created = self.oci_client.launch_instance(launch_arg, ad, ssh_key)
+            except Exception as exc:
+                classified = classify_error(exc)
+                last_status = f"{classified.reason} ({classified.status}/{classified.code})"
+                sleep_seconds = 0.0
+                next_cursor = (cursor + 1) % len(active_targets)
+                next_target_name = active_targets[next_cursor].display_name
 
-                    if classified.action == ErrorAction.RETRY_CAPACITY:
-                        consecutive_429 = 0
-                        consecutive_unknown = 0
-                        sleep_seconds = float(
-                            self._rng(rl.min_interval_seconds, rl.max_interval_seconds)
+                if classified.action == ErrorAction.RETRY_CAPACITY:
+                    consecutive_429 = 0
+                    consecutive_unknown = 0
+                    sleep_seconds = float(
+                        self._rng(rl.min_interval_seconds, rl.max_interval_seconds)
+                    )
+                    if len(active_targets) > 1:
+                        logger.info(
+                            "[%s | 第 %d 次] 容量不足 (Out of host capacity, %s)，%.1f 秒后轮换至 %s",
+                            target.display_name,
+                            attempts,
+                            ad,
+                            sleep_seconds,
+                            next_target_name,
                         )
+                    else:
                         logger.info(
                             "[%s | 第 %d 次] 容量不足 (Out of host capacity, %s)，%.1f 秒后重试",
                             target.display_name,
@@ -662,292 +699,309 @@ class LauncherService:
                             sleep_seconds,
                         )
 
-                    elif classified.action == ErrorAction.BACKOFF_RATE_LIMIT:
-                        consecutive_429 += 1
-                        total_429 += 1
-                        stats["total_429"] += 1
-                        consecutive_unknown = 0
-                        raw_backoff = rl.too_many_requests_base_backoff_seconds * (
-                            2 ** (consecutive_429 - 1)
-                        )
-                        capped = min(raw_backoff, rl.too_many_requests_max_backoff_seconds)
-                        if consecutive_429 >= rl.max_consecutive_429_before_pause:
-                            sleep_seconds = float(rl.too_many_requests_max_backoff_seconds)
-                            logger.warning(
-                                "[%s | 第 %d 次] 连续触发 %d 次 429 限流，发送告警并暂停 %s",
-                                target.display_name,
-                                attempts,
-                                consecutive_429,
-                                format_duration(sleep_seconds),
-                            )
-                            if self.cfg.account_label:
-                                self.notifier.notify_rate_limited(
-                                    consecutive_429, sleep_seconds, account_label=self.cfg.account_label
-                                )
-                            else:
-                                self.notifier.notify_rate_limited(consecutive_429, sleep_seconds)
-                        else:
-                            jitter = float(self._rng(0, min(60.0, capped * 0.1)))
-                            sleep_seconds = min(
-                                float(capped) + jitter,
-                                float(rl.too_many_requests_max_backoff_seconds),
-                            )
-                            logger.warning(
-                                "[%s | 第 %d 次] 触发 429 限流（连续 %d 次），指数退避 %.1f 秒",
-                                target.display_name,
-                                attempts,
-                                consecutive_429,
-                                sleep_seconds,
-                            )
-
-                    elif classified.action == ErrorAction.RETRY_TRANSIENT:
-                        if classified.reason == "unknown_server_error":
-                            consecutive_unknown += 1
-                            logger.warning(
-                                "[%s | 第 %d 次] 未知错误 (%d/%d): status=%s code=%s msg=%s",
-                                target.display_name,
-                                attempts,
-                                consecutive_unknown,
-                                rl.max_consecutive_unknown_errors,
-                                classified.status,
-                                classified.code,
-                                classified.message,
-                            )
-                            if consecutive_unknown >= rl.max_consecutive_unknown_errors:
-                                detail = (
-                                    f"目标 {target.display_name} 连续出现 {consecutive_unknown} 次未知错误。\n"
-                                    f"最后错误: status={classified.status} code={classified.code} "
-                                    f"msg={classified.message}"
-                                )
-                                logger.error("达到连续未知错误阈值，停止服务: %s", detail)
-                                self._report_status_tags(
-                                    stats,
-                                    status="FATAL_STOP",
-                                    target_name=target.display_name,
-                                    target_attempts=attempts,
-                                    done_count=len(completed_targets),
-                                    total_targets=len(targets),
-                                    last_status="连续未知错误过多",
-                                )
-                                self._notify_fatal_compat("连续未知错误过多", detail)
-                                return EXIT_FATAL_STOP
-                        else:
-                            logger.warning(
-                                "[%s | 第 %d 次] 临时网络/网关错误: status=%s code=%s msg=%s",
-                                target.display_name,
-                                attempts,
-                                classified.status,
-                                classified.code,
-                                classified.message,
-                            )
-                        sleep_seconds = float(rl.transient_error_backoff_seconds)
-
-                    else:  # ErrorAction.STOP_FATAL
-                        detail = (
-                            f"目标={target.display_name}, status={classified.status}, "
-                            f"code={classified.code}, message={classified.message}"
-                        )
-                        logger.error("[%s | 第 %d 次] 致命错误，立即停止: %s", target.display_name, attempts, detail)
-                        self._report_status_tags(
-                            stats,
-                            status="FATAL_STOP",
-                            target_name=target.display_name,
-                            target_attempts=attempts,
-                            done_count=len(completed_targets),
-                            total_targets=len(targets),
-                            last_status=f"{classified.code}: {classified.message}",
-                        )
-                        self._notify_fatal_compat(classified.code or "致命错误", detail)
-                        return EXIT_FATAL_STOP
-
-                    now_ts = self._clock()
-                    by_attempts = (
-                        self._report_tags_every > 0
-                        and attempts % self._report_tags_every == 0
+                elif classified.action == ErrorAction.BACKOFF_RATE_LIMIT:
+                    consecutive_429 += 1
+                    total_429 += 1
+                    stats["total_429"] += 1
+                    consecutive_unknown = 0
+                    raw_backoff = rl.too_many_requests_base_backoff_seconds * (
+                        2 ** (consecutive_429 - 1)
                     )
-                    by_interval = (
-                        self._silent_push_interval_seconds > 0
-                        and (now_ts - self._last_silent_push) >= self._silent_push_interval_seconds
-                    )
-                    if (
-                        classified.action == ErrorAction.BACKOFF_RATE_LIMIT
-                        or attempts == 1
-                        or by_attempts
-                        or by_interval
-                    ):
-                        tag_status = (
-                            "RATE_LIMITED"
-                            if classified.action == ErrorAction.BACKOFF_RATE_LIMIT
-                            else "RUNNING"
+                    capped = min(raw_backoff, rl.too_many_requests_max_backoff_seconds)
+                    if consecutive_429 >= rl.max_consecutive_429_before_pause:
+                        sleep_seconds = float(rl.too_many_requests_max_backoff_seconds)
+                        logger.warning(
+                            "[%s | 第 %d 次] 连续触发 %d 次 429 限流（账号级），发送告警并暂停 %s",
+                            target.display_name,
+                            attempts,
+                            consecutive_429,
+                            format_duration(sleep_seconds),
                         )
-                        self._report_status_tags(
-                            stats,
-                            status=tag_status,
-                            target_name=target.display_name,
-                            target_attempts=attempts,
-                            done_count=len(completed_targets),
-                            total_targets=len(targets),
-                            last_status=last_status,
-                            created_instances=_completed_specs_snapshot(),
-                            pending_targets=_pending_specs_snapshot(active_name=target.display_name),
+                        if self.cfg.account_label:
+                            self.notifier.notify_rate_limited(
+                                consecutive_429, sleep_seconds, account_label=self.cfg.account_label
+                            )
+                        else:
+                            self.notifier.notify_rate_limited(consecutive_429, sleep_seconds)
+                    else:
+                        jitter = float(self._rng(0, min(60.0, capped * 0.1)))
+                        sleep_seconds = min(
+                            float(capped) + jitter,
+                            float(rl.too_many_requests_max_backoff_seconds),
+                        )
+                        logger.warning(
+                            "[%s | 第 %d 次] 触发 429 限流（账号级连续 %d 次），指数退避 %.1f 秒",
+                            target.display_name,
+                            attempts,
+                            consecutive_429,
+                            sleep_seconds,
                         )
 
-                    last_heartbeat = self._maybe_send_heartbeat(
-                        start_time=start_time,
-                        last_heartbeat=last_heartbeat,
-                        attempts=attempts,
-                        rate_limit_hits=total_429,
-                        last_status=last_status,
+                elif classified.action == ErrorAction.RETRY_TRANSIENT:
+                    if classified.reason == "unknown_server_error":
+                        consecutive_unknown += 1
+                        logger.warning(
+                            "[%s | 第 %d 次] 未知错误 (%d/%d): status=%s code=%s msg=%s",
+                            target.display_name,
+                            attempts,
+                            consecutive_unknown,
+                            rl.max_consecutive_unknown_errors,
+                            classified.status,
+                            classified.code,
+                            classified.message,
+                        )
+                        if consecutive_unknown >= rl.max_consecutive_unknown_errors:
+                            detail = (
+                                f"连续出现 {consecutive_unknown} 次未知错误（当前目标 {target.display_name}）。\n"
+                                f"最后错误: status={classified.status} code={classified.code} "
+                                f"msg={classified.message}"
+                            )
+                            logger.error("达到连续未知错误阈值，停止服务: %s", detail)
+                            self._report_status_tags(
+                                stats,
+                                status="FATAL_STOP",
+                                target_name=target.display_name,
+                                target_attempts=attempts,
+                                done_count=len(completed_targets),
+                                total_targets=len(targets),
+                                last_status="连续未知错误过多",
+                                created_instances=_completed_specs_snapshot(),
+                                pending_targets=_pending_specs_snapshot(active_name=target.display_name),
+                            )
+                            self._notify_fatal_compat("连续未知错误过多", detail)
+                            return EXIT_FATAL_STOP
+                    else:
+                        logger.warning(
+                            "[%s | 第 %d 次] 临时网络/网关错误: status=%s code=%s msg=%s",
+                            target.display_name,
+                            attempts,
+                            classified.status,
+                            classified.code,
+                            classified.message,
+                        )
+                    sleep_seconds = float(rl.transient_error_backoff_seconds)
+
+                else:  # ErrorAction.STOP_FATAL
+                    detail = (
+                        f"目标={target.display_name}, status={classified.status}, "
+                        f"code={classified.code}, message={classified.message}"
+                    )
+                    logger.error("[%s | 第 %d 次] 致命错误，立即停止: %s", target.display_name, attempts, detail)
+                    self._report_status_tags(
+                        stats,
+                        status="FATAL_STOP",
                         target_name=target.display_name,
+                        target_attempts=attempts,
+                        done_count=len(completed_targets),
+                        total_targets=len(targets),
+                        last_status=f"{classified.code}: {classified.message}",
+                        created_instances=_completed_specs_snapshot(),
+                        pending_targets=_pending_specs_snapshot(active_name=target.display_name),
                     )
-                    self._sleep_interruptibly(sleep_seconds)
-                    continue
+                    self._notify_fatal_compat(classified.code or "致命错误", detail)
+                    return EXIT_FATAL_STOP
 
-                # Launch succeeded! Immediately persist sentinel before waiting for IP
-                elapsed = self._clock() - start_time
-                logger.info(
-                    "[%s | 第 %d 次] 实例创建请求成功! id=%s ad=%s，立即写入状态防止重复创建",
-                    target.display_name,
-                    attempts,
-                    created.get("id"),
-                    created.get("availability_domain"),
+                now_ts = self._clock()
+                by_attempts = (
+                    self._report_tags_every > 0
+                    and stats["total_attempts"] % self._report_tags_every == 0
                 )
-                # Strip password before writing to disk if we only want it in TG, wait - keep metadata without plaintext password
-                safe_created = {k: v for k, v in created.items() if k != "login_password"}
-                if not is_multi:
-                    _atomic_write_json(
-                        self.completed_path,
-                        {
-                            "status": "created",
-                            "recorded_at": _utc_now_iso(),
-                            "attempts": attempts,
-                            "elapsed_seconds": round(elapsed, 2),
-                            "instance": safe_created,
-                        },
+                by_interval = (
+                    self._silent_push_interval_seconds > 0
+                    and (now_ts - self._last_silent_push) >= self._silent_push_interval_seconds
+                )
+                if (
+                    classified.action == ErrorAction.BACKOFF_RATE_LIMIT
+                    or stats["total_attempts"] == 1
+                    or by_attempts
+                    or by_interval
+                ):
+                    tag_status = (
+                        "RATE_LIMITED"
+                        if classified.action == ErrorAction.BACKOFF_RATE_LIMIT
+                        else "RUNNING"
                     )
-                else:
-                    completed_targets[target.display_name] = {
+                    self._report_status_tags(
+                        stats,
+                        status=tag_status,
+                        target_name=target.display_name,
+                        target_attempts=attempts,
+                        done_count=len(completed_targets),
+                        total_targets=len(targets),
+                        last_status=last_status,
+                        created_instances=_completed_specs_snapshot(),
+                        pending_targets=_pending_specs_snapshot(active_name=target.display_name),
+                    )
+
+                last_heartbeat = self._maybe_send_heartbeat(
+                    start_time=start_time,
+                    last_heartbeat=last_heartbeat,
+                    attempts=stats["total_attempts"],
+                    rate_limit_hits=total_429,
+                    last_status=last_status,
+                    target_name=target.display_name,
+                )
+                cursor = next_cursor
+                self._sleep_interruptibly(sleep_seconds)
+                continue
+
+            # Launch succeeded! Reset account-level error counters & immediately persist sentinel
+            consecutive_429 = 0
+            consecutive_unknown = 0
+            elapsed = self._clock() - start_time
+            logger.info(
+                "[%s | 第 %d 次] 实例创建请求成功! id=%s ad=%s，立即写入状态防止重复创建",
+                target.display_name,
+                attempts,
+                created.get("id"),
+                created.get("availability_domain"),
+            )
+            # Strip password before writing to disk if we only want it in TG
+            safe_created = {k: v for k, v in created.items() if k != "login_password"}
+            if not is_multi:
+                _atomic_write_json(
+                    self.completed_path,
+                    {
                         "status": "created",
                         "recorded_at": _utc_now_iso(),
                         "attempts": attempts,
                         "elapsed_seconds": round(elapsed, 2),
                         "instance": safe_created,
-                    }
-                    _atomic_write_json(
-                        self.completed_path,
-                        {
-                            "all_completed": False,
-                            "completed_targets": completed_targets,
-                        },
-                    )
-
-                ip_info = self.oci_client.wait_and_get_instance_ips(
-                    instance_id=created["id"],
-                    compartment_id=target.compartment_id,
-                    timeout_seconds=rl.wait_for_public_ip_timeout_seconds,
+                    },
                 )
-                merged_for_notify = {**created, **ip_info}
-                merged_for_disk = {**safe_created, **ip_info}
-                total_elapsed = self._clock() - start_time
-
-                if not is_multi:
-                    _atomic_write_json(
-                        self.completed_path,
-                        {
-                            "status": "created",
-                            "recorded_at": _utc_now_iso(),
-                            "attempts": attempts,
-                            "elapsed_seconds": round(total_elapsed, 2),
-                            "instance": merged_for_disk,
-                        },
-                    )
-                    self._notify_success_compat(
-                        merged_for_notify,
-                        attempts=attempts,
-                        elapsed_seconds=total_elapsed,
-                        target_index=1,
-                        total_targets=1,
-                    )
-                    summary_list = [_serialize_completed_instance(target, merged_for_disk)]
-                    self._report_status_tags(
-                        stats,
-                        status="COMPLETED",
-                        target_name=target.display_name,
-                        target_attempts=attempts,
-                        done_count=1,
-                        total_targets=1,
-                        last_status="created",
-                        created_instances=summary_list,
-                        pending_targets=[],
-                    )
-                    self._maybe_send_private_key(target, merged_for_notify)
-                    logger.info(
-                        "抢机完成并已发送 Telegram 通知: id=%s public_ip=%s，服务退出。",
-                        merged_for_disk.get("id"),
-                        merged_for_disk.get("public_ip"),
-                    )
-                    return EXIT_SUCCESS
-
+            else:
                 completed_targets[target.display_name] = {
                     "status": "created",
                     "recorded_at": _utc_now_iso(),
                     "attempts": attempts,
-                    "elapsed_seconds": round(total_elapsed, 2),
-                    "instance": merged_for_disk,
+                    "elapsed_seconds": round(elapsed, 2),
+                    "instance": safe_created,
                 }
-                all_done = len(completed_targets) >= len(targets)
                 _atomic_write_json(
                     self.completed_path,
                     {
-                        "all_completed": all_done,
+                        "all_completed": False,
                         "completed_targets": completed_targets,
+                    },
+                )
+
+            ip_info = self.oci_client.wait_and_get_instance_ips(
+                instance_id=created["id"],
+                compartment_id=target.compartment_id,
+                timeout_seconds=rl.wait_for_public_ip_timeout_seconds,
+            )
+            merged_for_notify = {**created, **ip_info}
+            merged_for_disk = {**safe_created, **ip_info}
+            total_elapsed = self._clock() - start_time
+
+            if not is_multi:
+                _atomic_write_json(
+                    self.completed_path,
+                    {
+                        "status": "created",
+                        "recorded_at": _utc_now_iso(),
+                        "attempts": attempts,
+                        "elapsed_seconds": round(total_elapsed, 2),
+                        "instance": merged_for_disk,
                     },
                 )
                 self._notify_success_compat(
                     merged_for_notify,
                     attempts=attempts,
                     elapsed_seconds=total_elapsed,
-                    target_index=idx,
-                    total_targets=len(targets),
+                    target_index=1,
+                    total_targets=1,
                 )
-                summary_list = _completed_specs_snapshot()
-                next_pending = _pending_specs_snapshot()
-                if next_pending:
-                    next_pending[0]["active"] = True
+                summary_list = [_serialize_completed_instance(target, merged_for_disk)]
                 self._report_status_tags(
                     stats,
-                    status="COMPLETED" if all_done else "RUNNING",
-                    target_name=next_pending[0]["display_name"] if next_pending else target.display_name,
-                    target_attempts=0 if next_pending else attempts,
-                    done_count=len(completed_targets),
-                    total_targets=len(targets),
-                    last_status="created",
-                    created_instances=summary_list,
-                    pending_targets=next_pending,
-                )
-                self._maybe_send_private_key(target, merged_for_notify)
-                if not all_done:
-                    logger.info(
-                        "目标 %s 已完成，等待短间隔后切换至下一目标...",
-                        target.display_name,
-                    )
-                    self._sleep_interruptibly(min(30.0, float(rl.min_interval_seconds)))
-                break
-
-            if self._stop_event.is_set() and target.display_name not in completed_targets:
-                self._report_status_tags(
-                    stats,
-                    status="STOPPED",
+                    status="COMPLETED",
                     target_name=target.display_name,
                     target_attempts=attempts,
-                    done_count=len(completed_targets),
-                    total_targets=len(targets),
-                    last_status="收到停止信号",
+                    done_count=1,
+                    total_targets=1,
+                    last_status="created",
+                    created_instances=summary_list,
+                    pending_targets=[],
                 )
-                logger.info("抢机服务收到停止信号，已安全退出（当前目标 %s）。", target.display_name)
+                self._maybe_send_private_key(target, merged_for_notify)
+                logger.info(
+                    "抢机完成并已发送 Telegram 通知: id=%s public_ip=%s，服务退出。",
+                    merged_for_disk.get("id"),
+                    merged_for_disk.get("public_ip"),
+                )
                 return EXIT_SUCCESS
 
-        if is_multi and len(completed_targets) >= len(targets):
+            completed_targets[target.display_name] = {
+                "status": "created",
+                "recorded_at": _utc_now_iso(),
+                "attempts": attempts,
+                "elapsed_seconds": round(total_elapsed, 2),
+                "instance": merged_for_disk,
+            }
+            active_targets.pop(cursor)
+            all_done = len(active_targets) == 0
+            if not all_done:
+                cursor %= len(active_targets)
+            _atomic_write_json(
+                self.completed_path,
+                {
+                    "all_completed": all_done,
+                    "completed_targets": completed_targets,
+                },
+            )
+            self._notify_success_compat(
+                merged_for_notify,
+                attempts=attempts,
+                elapsed_seconds=total_elapsed,
+                target_index=idx,
+                total_targets=len(targets),
+            )
+            summary_list = _completed_specs_snapshot()
+            next_name = (
+                active_targets[cursor].display_name if active_targets else target.display_name
+            )
+            next_pending = _pending_specs_snapshot(active_name=next_name if active_targets else "")
+            self._report_status_tags(
+                stats,
+                status="COMPLETED" if all_done else "RUNNING",
+                target_name=next_name,
+                target_attempts=(
+                    int(stats["target_attempts"].get(next_name, 0)) if active_targets else attempts
+                ),
+                done_count=len(completed_targets),
+                total_targets=len(targets),
+                last_status="created",
+                created_instances=summary_list,
+                pending_targets=next_pending,
+            )
+            self._maybe_send_private_key(target, merged_for_notify)
+            if not all_done:
+                logger.info(
+                    "目标 %s 已完成并移出队列，等待短间隔后继续抢 %s...",
+                    target.display_name,
+                    next_name,
+                )
+                self._sleep_interruptibly(min(30.0, float(rl.min_interval_seconds)))
+
+        if self._stop_event.is_set() and active_targets:
+            cur_target = active_targets[cursor % len(active_targets)]
+            cur_attempts = int(stats["target_attempts"].get(cur_target.display_name, 0))
+            self._report_status_tags(
+                stats,
+                status="STOPPED",
+                target_name=cur_target.display_name,
+                target_attempts=cur_attempts,
+                done_count=len(completed_targets),
+                total_targets=len(targets),
+                last_status="收到停止信号",
+                created_instances=_completed_specs_snapshot(),
+                pending_targets=_pending_specs_snapshot(active_name=cur_target.display_name),
+            )
+            logger.info("抢机服务收到停止信号，已安全退出（当前目标 %s）。", cur_target.display_name)
+            return EXIT_SUCCESS
+
+        if is_multi and not active_targets:
             self.notifier.notify_all_completed(
                 list(completed_targets.values()), account_label=self.cfg.account_label
             )
