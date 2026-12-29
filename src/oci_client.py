@@ -334,6 +334,29 @@ class OciClientWrapper:
         self._self_instance_id = None
         return None
 
+    def get_self_instance_metadata(self) -> dict[str, Any] | None:
+        """Read current OCI instance metadata via IMDSv2 (returns None off-OCI)."""
+        req = urllib.request.Request(
+            "http://169.254.169.254/opc/v2/instance/",
+            headers={"Authorization": "Bearer Oracle"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            iid = str(data.get("id") or "")
+            if not iid.startswith("ocid1.instance."):
+                return None
+            return {
+                "id": iid,
+                "display_name": str(data.get("displayName") or data.get("hostname") or ""),
+                "shape": str(data.get("shape") or ""),
+                "region": str(data.get("region") or data.get("canonicalRegionName") or ""),
+                "compartment_id": str(data.get("compartmentId") or ""),
+            }
+        except Exception:
+            return None
+
     def update_instance_tags(
         self, instance_id: str, snipe_tags: dict[str, str]
     ) -> bool:

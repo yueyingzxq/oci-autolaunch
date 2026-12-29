@@ -175,6 +175,7 @@ class LauncherService:
         clock_fn: Callable[[], float] | None = None,
         rng_fn: Callable[[float, float], float] | None = None,
         report_tags_every: int | None = None,
+        host_oci_client_factory: Callable[[str, str], Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self.oci_client = oci_client
@@ -182,6 +183,7 @@ class LauncherService:
         self._custom_sleep = sleep_fn
         self._clock = clock_fn or time.monotonic
         self._rng = rng_fn or random.uniform
+        self._host_oci_client_factory = host_oci_client_factory
         default_every = getattr(cfg.report, "report_every_attempts", 0) if hasattr(cfg, "report") else 0
         self._report_tags_every = (
             max(1, int(report_tags_every))
@@ -331,8 +333,29 @@ class LauncherService:
             )
             return False
 
+        host_cfg_file = (self.cfg.runtime.self_terminate_oci_config_file or "").strip()
+        host_profile = (self.cfg.runtime.self_terminate_oci_profile or "DEFAULT").strip()
+        is_cross_host = bool(host_cfg_file)
+        if is_cross_host:
+            try:
+                if self._host_oci_client_factory is not None:
+                    term_client = self._host_oci_client_factory(host_cfg_file, host_profile)
+                else:
+                    from .oci_client import OciClientWrapper
+
+                    term_client = OciClientWrapper(host_cfg_file, host_profile)
+            except Exception as exc:
+                logger.warning("初始化跨账号跳板机凭证失败，取消自动销毁: %s", exc)
+                self._send_plain_notice(
+                    f"⚠️ 初始化跳板机所属账号凭证失败，已取消自动销毁: <code>{_esc(exc)}</code>\n"
+                    "请手动登录跳板机所属账号控制台终结本机。"
+                )
+                return False
+        else:
+            term_client = self.oci_client
+
         try:
-            detail = self.oci_client.get_instance_detail(self_id)
+            detail = term_client.get_instance_detail(self_id)
         except Exception as exc:
             logger.warning("查询本机实例规格失败，取消自动销毁: %s", exc)
             self._send_plain_notice(
@@ -358,8 +381,9 @@ class LauncherService:
         delay = max(0, int(self.cfg.runtime.self_terminate_delay_seconds))
         preserve_bv = bool(self.cfg.runtime.self_terminate_preserve_boot_volume)
         bv_text = "保留启动卷" if preserve_bv else "同时删除启动卷（停止计费）"
+        cred_note = "（跨账号跳板机凭证）" if is_cross_host else ""
         self._send_plain_notice(
-            "🧹 <b>全部目标已抢机完成，即将自动销毁临时跳板机</b>\n"
+            f"🧹 <b>全部目标已抢机完成，即将自动销毁临时跳板机{cred_note}</b>\n"
             f"实例: <code>{_esc(name)}</code>\n"
             f"规格: <code>{_esc(shape)}</code>\n"
             f"OCID: <code>{_esc(self_id)}</code>\n"
@@ -374,7 +398,7 @@ class LauncherService:
                 return False
 
         try:
-            self.oci_client.terminate_instance(self_id, preserve_boot_volume=preserve_bv)
+            term_client.terminate_instance(self_id, preserve_boot_volume=preserve_bv)
         except Exception as exc:
             logger.error("自动销毁临时跳板机失败 (%s): %s", name, exc)
             self._send_plain_notice(

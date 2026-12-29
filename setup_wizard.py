@@ -50,6 +50,8 @@ def build_node_config_dict(
     report_every_attempts: int = 1,
     self_terminate_on_complete: bool = False,
     self_terminate_preserve_boot_volume: bool = False,
+    self_terminate_oci_config_file: str = "",
+    self_terminate_oci_profile: str = "DEFAULT",
 ) -> dict[str, Any]:
     """Build config.yaml dictionary in Bot-relay mode (no Telegram Bot Token on jump host)."""
     if login_mode not in ("ssh_key", "password", "both"):
@@ -117,6 +119,8 @@ def build_node_config_dict(
             "self_terminate_on_complete": bool(self_terminate_on_complete),
             "self_terminate_preserve_boot_volume": bool(self_terminate_preserve_boot_volume),
             "self_terminate_delay_seconds": 10,
+            "self_terminate_oci_config_file": self_terminate_oci_config_file.strip(),
+            "self_terminate_oci_profile": self_terminate_oci_profile.strip() or "DEFAULT",
         },
     }
 
@@ -211,18 +215,25 @@ def _read_pem_text() -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def _setup_oci_credentials() -> Path:
+def _setup_oci_credentials(
+    cfg_filename: str = "config",
+    pem_filename: str = "oci_api_key.pem",
+    role_label: str = "目标抢机账号",
+) -> Path:
     oci_dir = Path("~/.oci").expanduser()
-    cfg_path = oci_dir / "config"
-    pem_path = oci_dir / "oci_api_key.pem"
+    cfg_path = oci_dir / cfg_filename
+    pem_path = oci_dir / pem_filename
 
     if cfg_path.is_file() and pem_path.is_file():
-        ans = input(f"\n检测到已有 OCI 配置 ({cfg_path})，是否直接复用？[Y/n]: ").strip().lower()
+        ans = input(
+            f"\n检测到已有「{role_label}」OCI 配置 ({cfg_path})，是否直接复用？[Y/n]: "
+        ).strip().lower()
         if ans in ("", "y", "yes"):
             return cfg_path
 
     oci_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(oci_dir, 0o700)
+    print(f"\n--- 配置「{role_label}」的 OCI API 凭证 ---")
 
     while True:
         cfg_text = _read_multiline_config()
@@ -320,7 +331,11 @@ def run_wizard(args: argparse.Namespace) -> int:
             if cont not in ("y", "yes"):
                 return 1
 
-    oci_cfg_path = _setup_oci_credentials()
+    oci_cfg_path = _setup_oci_credentials(
+        cfg_filename="config",
+        pem_filename="oci_api_key.pem",
+        role_label="目标抢机账号",
+    )
     client = OciClientWrapper(str(oci_cfg_path), "DEFAULT")
 
     print("\n[1/4] 正在测试 OCI API 连通性...")
@@ -328,14 +343,33 @@ def run_wizard(args: argparse.Namespace) -> int:
     ads = client.list_availability_domains(tenancy_id)
     print(f"✅ 连通成功！Region: {client.region} | 可用区: {', '.join(ads)}")
 
+    self_id = client.get_self_instance_id()
+    imds_meta = client.get_self_instance_metadata() if self_id else None
+    same_acct_detail: dict[str, Any] | None = None
+    is_cross_account_host = False
+    if self_id:
+        try:
+            same_acct_detail = client.get_instance_detail(self_id)
+        except Exception:
+            is_cross_account_host = True
+            print("  ℹ️ 检测到跨账号跳板机模式（当前跳板机不属于上述目标抢机账号）。")
+    else:
+        is_cross_account_host = True
+
     print("\n[2/4] 正在检查赠金 / 30 天试用期状态...")
     trial = check_trial_credit_eligibility(client)
     print(f"  {trial['summary']}")
     if not trial["eligible"]:
-        print(f"[警告] {trial['error']}")
-        cont = input("是否仍继续部署抢机服务？[y/N]: ").strip().lower()
-        if cont not in ("y", "yes"):
-            return 1
+        if is_cross_account_host:
+            print(
+                "  ℹ️ 检测到跨账号/独立跳板机模式：目标账号虽已过 30 天试用期，"
+                "但本服务强制仅抢 Always Free 永久免费实例，不会产生费用，自动继续。"
+            )
+        else:
+            print(f"[警告] {trial['error']}")
+            cont = input("是否仍继续部署抢机服务？[y/N]: ").strip().lower()
+            if cont not in ("y", "yes"):
+                return 1
 
     print("\n[3/4] 正在检查并自动补齐网络、路由及 IPv4 全流量放行规则...")
     net_res = ensure_public_network_ready(client, tenancy_id)
@@ -394,23 +428,47 @@ def run_wizard(args: argparse.Namespace) -> int:
 
     login_mode = _prompt_login_mode()
     self_terminate_on_complete = False
-    self_id = client.get_self_instance_id()
-    if self_id:
-        try:
-            self_detail = client.get_instance_detail(self_id)
-        except Exception as exc:
-            print(f"\n[提示] 无法查询当前跳板机规格（已默认关闭完成后自毁）: {exc}")
+    self_terminate_oci_config_file = ""
+    if self_id and not is_cross_account_host and same_acct_detail is not None:
+        self_shape = str(same_acct_detail.get("shape") or "")
+        self_name = str(same_acct_detail.get("display_name") or self_id)
+        if self_shape and self_shape not in FREE_SHAPES:
+            print(f"\n检测到当前跳板机为临时付费机型: {self_name} ({self_shape})")
+            ans = input(
+                "全部目标抢机成功且密钥/通知发送完毕后，是否自动销毁本机及启动卷以节省赠金？[Y/n]: "
+            ).strip().lower()
+            self_terminate_on_complete = ans in ("", "y", "yes")
         else:
-            self_shape = str(self_detail.get("shape") or "")
-            self_name = str(self_detail.get("display_name") or self_id)
-            if self_shape and self_shape not in FREE_SHAPES:
-                print(f"\n检测到当前跳板机为临时付费机型: {self_name} ({self_shape})")
-                ans = input(
-                    "全部目标抢机成功且密钥/通知发送完毕后，是否自动销毁本机及启动卷以节省赠金？[Y/n]: "
-                ).strip().lower()
-                self_terminate_on_complete = ans in ("", "y", "yes")
-            else:
-                print("\n检测到本机为 Always Free 免费机型，自动关闭完成后自毁功能以防误删。")
+            print("\n检测到本机为 Always Free 免费机型，自动关闭完成后自毁功能以防误删。")
+    elif self_id and is_cross_account_host:
+        host_shape = str((imds_meta or {}).get("shape") or "")
+        host_name = str((imds_meta or {}).get("display_name") or self_id)
+        if host_shape and host_shape in FREE_SHAPES:
+            print("\n检测到本跳板机为 Always Free 免费机型，自动关闭完成后自毁功能以防误删。")
+        else:
+            print(f"\n=== 跨账号跳板机自毁选项（本机: {host_name} / {host_shape or '未知规格'}）===")
+            print("  1. 不配置（默认）— 抢机完成后发通知提醒你手动到跳板机所属账号（B 账号）控制台销毁本机")
+            print("  2. 额外配置跳板机所属账号（B 账号）API Key — 全部抢机完成后自动销毁本机及启动卷")
+            st_choice = input("请输入序号 [1-2，默认 1]: ").strip() or "1"
+            if st_choice == "2":
+                host_cfg_path = _setup_oci_credentials(
+                    cfg_filename="config_host",
+                    pem_filename="oci_host_api_key.pem",
+                    role_label="跳板机所属账号（B 账号）",
+                )
+                try:
+                    host_client = OciClientWrapper(str(host_cfg_path), "DEFAULT")
+                    host_detail = host_client.get_instance_detail(self_id)
+                except Exception as exc:
+                    print(f"[警告] 使用跳板机账号凭证查询本机失败（已关闭自动销毁，不影响抢机）: {exc}")
+                else:
+                    h_shape = str(host_detail.get("shape") or "")
+                    if not h_shape or h_shape in FREE_SHAPES:
+                        print("[安全拦截] 检测到跳板机为免费机型或规格未知，已关闭自动销毁。")
+                    else:
+                        self_terminate_on_complete = True
+                        self_terminate_oci_config_file = str(host_cfg_path)
+                        print(f"✅ 已绑定跳板机账号凭证，抢机全部完成后将自动销毁 {host_detail.get('display_name') or self_id} ({h_shape})")
     priv_key, pub_key = _ensure_target_ssh_key()
 
     cfg_dict = build_node_config_dict(
@@ -426,6 +484,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         ssh_public_key_file=str(pub_key),
         ssh_private_key_file=str(priv_key),
         self_terminate_on_complete=self_terminate_on_complete,
+        self_terminate_oci_config_file=self_terminate_oci_config_file,
     )
 
     cfg_out = app_dir / "config.yaml"

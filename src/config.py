@@ -71,6 +71,8 @@ class RuntimeConfig:
     self_terminate_on_complete: bool = False
     self_terminate_preserve_boot_volume: bool = False
     self_terminate_delay_seconds: int = 10
+    self_terminate_oci_config_file: str = ""
+    self_terminate_oci_profile: str = "DEFAULT"
 
 
 @dataclass
@@ -264,6 +266,17 @@ def load_config(path: str) -> AppConfig:
         self_terminate_delay_seconds=max(
             0, int(rt_raw.get("self_terminate_delay_seconds", 10))
         ),
+        self_terminate_oci_config_file=(
+            _expand_path(
+                str(rt_raw.get("self_terminate_oci_config_file", "") or "").strip(),
+                base_dir=base_dir,
+            )
+            if str(rt_raw.get("self_terminate_oci_config_file", "") or "").strip()
+            else ""
+        ),
+        self_terminate_oci_profile=(
+            str(rt_raw.get("self_terminate_oci_profile", "DEFAULT") or "DEFAULT").strip()
+        ),
     )
 
     raw_bot_url = str(rep_raw.get("bot_url", "") or "").strip().rstrip("/")
@@ -411,6 +424,16 @@ def validate_config(cfg: AppConfig, require_instance_ids: bool = True) -> list[s
 
     if cfg.enforce_free_tier_limits:
         errors.extend(validate_free_tier_targets(targets))
+
+    if (
+        cfg.runtime.self_terminate_on_complete
+        and cfg.runtime.self_terminate_oci_config_file
+        and not Path(cfg.runtime.self_terminate_oci_config_file).expanduser().is_file()
+    ):
+        errors.append(
+            "runtime.self_terminate_oci_config_file 不存在: "
+            f"{cfg.runtime.self_terminate_oci_config_file}"
+        )
 
     has_relay = bool(cfg.report.resolved_bot_url and cfg.report.token)
     if cfg.telegram.enabled:

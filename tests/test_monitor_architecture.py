@@ -1097,6 +1097,120 @@ class TestJumpHostSelfTermination(unittest.TestCase):
             self.assertEqual(svc.run(), EXIT_SUCCESS)
             self.assertTrue(any("自动销毁临时跳板机失败" in str(c) for c in notifier.send_message.call_args_list))
 
+    def test_cross_account_self_terminate_uses_host_client_and_blocks_free_shape(self) -> None:
+        self_id = "ocid1.instance.oc1.ap-tokyo-1.acctbjumphost"
+        factory_calls: list[tuple[str, str]] = []
+
+        # 1. Happy path: Account B paid jump host terminates cleanly via Account B client
+        with tempfile.TemporaryDirectory() as tmp:
+            host_cfg_path = Path(tmp) / "config_host"
+            host_cfg_path.write_text("[DEFAULT]\n", encoding="utf-8")
+            cfg = self._make_cfg(tmp, enabled=True, multi=False, delay=0)
+            cfg.runtime.self_terminate_oci_config_file = str(host_cfg_path)
+            cfg.runtime.self_terminate_oci_profile = "DEFAULT"
+            self.assertEqual(validate_config(cfg), [])
+
+            acct_a = MagicMock()
+            acct_a.preflight_check.return_value = (["AD-1"], [])
+            acct_a.find_existing_instance.return_value = None
+            acct_a.get_self_instance_id.return_value = self_id
+            acct_a.launch_instance.return_value = {
+                "id": "ocid1.instance..accta_target",
+                "display_name": "oci-arm-free",
+                "availability_domain": "AD-1",
+                "shape": ARM_SHAPE,
+                "lifecycle_state": "PROVISIONING",
+            }
+            acct_a.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.30"}
+
+            acct_b = MagicMock()
+            acct_b.get_instance_detail.return_value = {
+                "id": self_id,
+                "display_name": "acctb-jump-paid",
+                "shape": "VM.Standard.E4.Flex",
+            }
+
+            def _factory(path: str, profile: str):
+                factory_calls.append((path, profile))
+                return acct_b
+
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=acct_a,
+                notifier=notifier,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                host_oci_client_factory=_factory,
+            )
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            self.assertEqual(factory_calls, [(str(host_cfg_path), "DEFAULT")])
+            acct_a.terminate_instance.assert_not_called()
+            acct_b.terminate_instance.assert_called_once_with(self_id, preserve_boot_volume=False)
+            self.assertTrue(any("跨账号跳板机凭证" in str(c) for c in notifier.send_message.call_args_list))
+
+        # 2. Safety guard: Account B free shape blocks termination
+        with tempfile.TemporaryDirectory() as tmp:
+            host_cfg_path = Path(tmp) / "config_host"
+            host_cfg_path.write_text("[DEFAULT]\n", encoding="utf-8")
+            cfg = self._make_cfg(tmp, enabled=True, multi=False, delay=0)
+            cfg.runtime.self_terminate_oci_config_file = str(host_cfg_path)
+            acct_a = MagicMock()
+            acct_a.preflight_check.return_value = (["AD-1"], [])
+            acct_a.find_existing_instance.return_value = None
+            acct_a.get_self_instance_id.return_value = self_id
+            acct_a.launch_instance.return_value = {
+                "id": "ocid1.instance..accta_target2",
+                "display_name": "oci-arm-free",
+                "availability_domain": "AD-1",
+                "shape": ARM_SHAPE,
+                "lifecycle_state": "PROVISIONING",
+            }
+            acct_a.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.31"}
+            acct_b = MagicMock()
+            acct_b.get_instance_detail.return_value = {
+                "id": self_id,
+                "display_name": "acctb-free-vm",
+                "shape": AMD_FREE_SHAPE,
+            }
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=acct_a,
+                notifier=notifier,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+                host_oci_client_factory=lambda p, pr: acct_b,
+            )
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            acct_b.terminate_instance.assert_not_called()
+            self.assertTrue(any("安全保护拦截" in str(c) for c in notifier.send_message.call_args_list))
+
+    def test_cross_account_config_roundtrip_and_missing_file_validation(self) -> None:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            host_cfg_path = Path(tmp) / "config_host"
+            cfg_dict = build_node_config_dict(
+                node_name="acctA",
+                compartment_id="ocid1.tenancy..t",
+                subnet_id="ocid1.subnet..s",
+                availability_domains=["AD-1"],
+                targets=PRESETS["arm_amd_default"].targets,
+                login_mode="ssh_key",
+                self_terminate_on_complete=True,
+                self_terminate_oci_config_file=str(host_cfg_path),
+            )
+            p = Path(tmp) / "config.yaml"
+            p.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            loaded = load_config(str(p))
+            self.assertEqual(loaded.runtime.self_terminate_oci_config_file, str(host_cfg_path))
+            # Missing host config file must fail validation when self_terminate_on_complete=True
+            errs = validate_config(loaded, require_instance_ids=False)
+            self.assertTrue(any("self_terminate_oci_config_file" in e for e in errs))
+            host_cfg_path.write_text("[DEFAULT]\n", encoding="utf-8")
+            self.assertFalse(any("self_terminate_oci_config_file" in e for e in validate_config(loaded, require_instance_ids=False)))
+
 
 class TestBotCommandsAndScripts(unittest.TestCase):
     def test_register_bot_commands_role_based_and_fault_tolerant(self) -> None:
