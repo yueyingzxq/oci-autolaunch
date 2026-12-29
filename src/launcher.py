@@ -177,10 +177,15 @@ class LauncherService:
         self._custom_sleep = sleep_fn
         self._clock = clock_fn or time.monotonic
         self._rng = rng_fn or random.uniform
-        default_every = getattr(cfg.report, "report_every_attempts", 5) if hasattr(cfg, "report") else 5
-        self._report_tags_every = max(
-            1, int(report_tags_every if report_tags_every is not None else default_every)
+        default_every = getattr(cfg.report, "report_every_attempts", 0) if hasattr(cfg, "report") else 0
+        self._report_tags_every = (
+            max(1, int(report_tags_every))
+            if report_tags_every is not None
+            else (max(1, int(default_every)) if default_every else 0)
         )
+        hb_mins = getattr(cfg.report, "heartbeat_push_minutes", 30.0) if hasattr(cfg, "report") else 30.0
+        self._silent_push_interval_seconds = max(0.0, float(hb_mins) * 60.0)
+        self._last_silent_push = -1e18
         self._stop_event = threading.Event()
         self.state_dir = Path(cfg.runtime.state_dir)
         self.lock_path = self.state_dir / "launcher.lock"
@@ -304,11 +309,14 @@ class LauncherService:
 
     def _push_webhook_status(self, payload: dict[str, Any]) -> bool:
         rep = getattr(self.cfg, "report", None)
-        if not rep or not rep.webhook_url or not rep.token:
+        if not rep or not rep.token:
+            return False
+        report_url = getattr(rep, "resolved_report_url", "") or getattr(rep, "webhook_url", "")
+        if not report_url:
             return False
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
-            rep.webhook_url,
+            report_url,
             data=body,
             headers={
                 "Content-Type": "application/json",
@@ -350,12 +358,19 @@ class LauncherService:
             logger.warning("写入 stats.json 失败: %s", exc)
 
         rep = getattr(self.cfg, "report", None)
-        if rep and rep.webhook_url and rep.token:
+        report_url = (
+            getattr(rep, "resolved_report_url", "") or getattr(rep, "webhook_url", "")
+            if rep
+            else ""
+        )
+        if rep and report_url and rep.token:
             completed_list = list(
                 stats.get("completed_targets") or stats.get("created_instances") or []
             )
+            node_name = getattr(rep, "node_name", "") or getattr(rep, "runner_name", "")
             payload = {
-                "runner_name": rep.runner_name,
+                "node_name": node_name,
+                "runner_name": node_name,
                 "account_label": self.cfg.account_label,
                 "status": status,
                 "current_target": target_name,
@@ -371,6 +386,7 @@ class LauncherService:
                 "pending_targets": list(stats.get("pending_targets") or []),
             }
             self._push_webhook_status(payload)
+            self._last_silent_push = self._clock()
 
         # Only touch OCI freeform_tags when explicitly enabled
         if not (rep and rep.enable_oci_tags):
@@ -744,10 +760,20 @@ class LauncherService:
                         self._notify_fatal_compat(classified.code or "致命错误", detail)
                         return EXIT_FATAL_STOP
 
+                    now_ts = self._clock()
+                    by_attempts = (
+                        self._report_tags_every > 0
+                        and attempts % self._report_tags_every == 0
+                    )
+                    by_interval = (
+                        self._silent_push_interval_seconds > 0
+                        and (now_ts - self._last_silent_push) >= self._silent_push_interval_seconds
+                    )
                     if (
                         classified.action == ErrorAction.BACKOFF_RATE_LIMIT
                         or attempts == 1
-                        or attempts % self._report_tags_every == 0
+                        or by_attempts
+                        or by_interval
                     ):
                         tag_status = (
                             "RATE_LIMITED"
@@ -762,6 +788,8 @@ class LauncherService:
                             done_count=len(completed_targets),
                             total_targets=len(targets),
                             last_status=last_status,
+                            created_instances=_completed_specs_snapshot(),
+                            pending_targets=_pending_specs_snapshot(active_name=target.display_name),
                         )
 
                     last_heartbeat = self._maybe_send_heartbeat(

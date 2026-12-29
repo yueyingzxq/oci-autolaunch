@@ -17,6 +17,7 @@ from src.launcher import EXIT_FATAL_STOP, EXIT_SUCCESS, LauncherService
 from src.oci_client import OciClientWrapper
 from src.oci_network import ensure_public_network_ready
 from src.presets import PRESETS, get_preset
+from src.relay_notifier import BotRelayNotifier
 from src.telegram_notifier import TelegramNotifier
 
 
@@ -44,7 +45,17 @@ def setup_logging(log_file: str | None = None) -> None:
     )
 
 
-def _build_notifier(cfg: AppConfig) -> TelegramNotifier:
+def _build_notifier(cfg: AppConfig) -> Any:
+    if (
+        not cfg.telegram.enabled
+        and cfg.report.resolved_bot_url
+        and cfg.report.token
+    ):
+        return BotRelayNotifier(
+            bot_url=cfg.report.resolved_bot_url,
+            token=cfg.report.token,
+            node_name=cfg.report.node_name or cfg.account_label,
+        )
     return TelegramNotifier(
         enabled=cfg.telegram.enabled,
         bot_token=cfg.telegram.bot_token,
@@ -239,14 +250,25 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 def cmd_test_tg(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
+    notifier = _build_notifier(cfg)
+    if isinstance(notifier, BotRelayNotifier):
+        ok = notifier.send_message(
+            f"🔔 <b>OCI 抢机节点中转测试通知</b>\n"
+            f"节点 <code>{cfg.report.node_name or cfg.account_label}</code> 与 Bot 监控通道连接正常！"
+        )
+        if ok:
+            print("Bot 中转测试通知发送成功！")
+            return EXIT_SUCCESS
+        print("Bot 中转测试通知发送失败，请检查 report.bot_url、token 及网络。", file=sys.stderr)
+        return 1
+
     if not cfg.telegram.enabled:
-        print("配置中 telegram.enabled 为 false，无法发送测试通知。", file=sys.stderr)
+        print("配置中 telegram.enabled 为 false 且未配置 report.bot_url/token，无法发送测试通知。", file=sys.stderr)
         return 1
     if not cfg.telegram.bot_token or not cfg.telegram.chat_id:
         print("请先填写 telegram.bot_token 和 telegram.chat_id。", file=sys.stderr)
         return 1
 
-    notifier = _build_notifier(cfg)
     ok = notifier.send_message(
         "🔔 <b>OCI 抢机服务 Telegram 测试通知</b>\n"
         "如果你收到这条消息，说明机器人配置正常！"

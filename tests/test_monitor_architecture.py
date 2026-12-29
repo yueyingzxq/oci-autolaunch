@@ -1,0 +1,483 @@
+"""Tests for Zero-Trust Pure-Monitor Bot, relay notifier, setup wizard, presets, network, and billing."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import bot  # noqa: E402
+from setup_wizard import build_node_config_dict  # noqa: E402
+from src.bot_store import NodeStore  # noqa: E402
+from src.config import (  # noqa: E402
+    AppConfig,
+    InstanceConfig,
+    RateLimitConfig,
+    ReportConfig,
+    RuntimeConfig,
+    TelegramConfig,
+    load_config,
+    validate_config,
+)
+from src.launcher import EXIT_SUCCESS, LauncherService  # noqa: E402
+from src.oci_auth_utils import (  # noqa: E402
+    parse_oci_config_text,
+    verify_pem_matches_fingerprint,
+)
+from src.oci_billing import check_trial_credit_eligibility  # noqa: E402
+from src.oci_network import (  # noqa: E402
+    ensure_public_network_ready,
+    inspect_public_network,
+)
+from src.presets import (  # noqa: E402
+    AMD_FREE_SHAPE,
+    ARM_SHAPE,
+    PRESETS,
+    TargetSpec,
+    compute_remaining_targets,
+    validate_free_tier_targets,
+)
+from src.relay_notifier import BotRelayNotifier  # noqa: E402
+from src.report_server import StatusReportServer  # noqa: E402
+
+
+class FakeCapErr(Exception):
+    status = 500
+    code = "InternalError"
+    message = "Out of host capacity."
+
+
+def _generate_test_rsa_pem_and_fp() -> tuple[bytes, str]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    der = priv.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    fp = ":".join(f"{b:02x}" for b in hashlib.md5(der).digest())
+    return pem, fp
+
+
+def _make_fake_models():
+    class _Obj:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    return SimpleNamespace(
+        CreateVcnDetails=_Obj,
+        CreateSubnetDetails=_Obj,
+        CreateInternetGatewayDetails=_Obj,
+        RouteRule=_Obj,
+        UpdateRouteTableDetails=_Obj,
+        IngressSecurityRule=_Obj,
+        EgressSecurityRule=_Obj,
+        UpdateSecurityListDetails=_Obj,
+    )
+
+
+class TestPresetsAndQuotaGuard(unittest.TestCase):
+    def test_all_presets_valid(self) -> None:
+        for key, plan in PRESETS.items():
+            self.assertEqual(validate_free_tier_targets(plan.targets), [], key)
+
+    def test_quota_violations_rejected(self) -> None:
+        self.assertTrue(
+            any(
+                "总数超限" in e
+                for e in validate_free_tier_targets(
+                    [
+                        TargetSpec("a1", AMD_FREE_SHAPE, 1, 1, 50),
+                        TargetSpec("a2", AMD_FREE_SHAPE, 1, 1, 50),
+                        TargetSpec("a3", ARM_SHAPE, 1, 6, 50),
+                    ]
+                )
+            )
+        )
+        self.assertTrue(
+            any(
+                "总存储超限" in e
+                for e in validate_free_tier_targets(
+                    [
+                        TargetSpec("arm", ARM_SHAPE, 4, 24, 150),
+                        TargetSpec("amd", AMD_FREE_SHAPE, 1, 1, 100),
+                    ]
+                )
+            )
+        )
+        self.assertTrue(
+            any(
+                "OCPU" in e
+                for e in validate_free_tier_targets(
+                    [
+                        TargetSpec("a1", ARM_SHAPE, 3, 18, 100),
+                        TargetSpec("a2", ARM_SHAPE, 2, 12, 100),
+                    ]
+                )
+            )
+        )
+        self.assertTrue(
+            any(
+                "非 Always Free" in e
+                for e in validate_free_tier_targets(
+                    [TargetSpec("paid", "VM.Standard.E4.Flex", 1, 1, 50)]
+                )
+            )
+        )
+
+    def test_compute_remaining_targets(self) -> None:
+        existing = [{"display_name": "my-amd", "shape": AMD_FREE_SHAPE, "ocpus": 1, "memory_in_gbs": 1}]
+        rem, skipped = compute_remaining_targets(PRESETS["arm_amd_default"].targets, existing)
+        self.assertEqual([t.shape for t in rem], [ARM_SHAPE])
+        self.assertEqual(len(skipped), 1)
+
+
+class TestOciNetwork(unittest.TestCase):
+    def _wrap(self, net: MagicMock) -> MagicMock:
+        client = MagicMock()
+        client.get_network_context.return_value = (net, _make_fake_models())
+        return client
+
+    def test_brand_new_creates_full_ipv4_network(self) -> None:
+        net = MagicMock()
+        net.list_subnets.return_value = SimpleNamespace(data=[])
+        net.list_vcns.return_value = SimpleNamespace(data=[])
+        net.create_vcn.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                id="ocid1.vcn..1",
+                display_name="oci-free-vcn",
+                cidr_block="10.0.0.0/16",
+                default_route_table_id="ocid1.rt..1",
+                default_security_list_id="ocid1.sl..1",
+            )
+        )
+        net.create_subnet.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                id="ocid1.subnet..1",
+                display_name="oci-free-public-subnet",
+                vcn_id="ocid1.vcn..1",
+                cidr_block="10.0.0.0/24",
+                route_table_id="ocid1.rt..1",
+                security_list_ids=["ocid1.sl..1"],
+                prohibit_public_ip_on_vnic=False,
+            )
+        )
+        net.list_internet_gateways.return_value = SimpleNamespace(data=[])
+        net.create_internet_gateway.return_value = SimpleNamespace(
+            data=SimpleNamespace(id="ocid1.igw..1", is_enabled=True)
+        )
+        net.get_route_table.return_value = SimpleNamespace(data=SimpleNamespace(route_rules=[]))
+        net.get_security_list.return_value = SimpleNamespace(
+            data=SimpleNamespace(ingress_security_rules=[], egress_security_rules=[])
+        )
+        client = self._wrap(net)
+        self.assertFalse(inspect_public_network(client, "t")["ready"])
+        res = ensure_public_network_ready(client, "t")
+        self.assertEqual(res["subnet"]["id"], "ocid1.subnet..1")
+        net.update_route_table.assert_called_once()
+        net.update_security_list.assert_called_once()
+
+    def test_existing_ready_network_is_noop(self) -> None:
+        net = MagicMock()
+        subnet = SimpleNamespace(
+            id="ocid1.subnet..pub",
+            display_name="pub",
+            vcn_id="vcn1",
+            cidr_block="10.0.0.0/24",
+            route_table_id="rt1",
+            security_list_ids=["sl1"],
+            prohibit_public_ip_on_vnic=False,
+            lifecycle_state="AVAILABLE",
+        )
+        net.list_subnets.return_value = SimpleNamespace(data=[subnet])
+        net.list_internet_gateways.return_value = SimpleNamespace(
+            data=[SimpleNamespace(id="igw1", lifecycle_state="AVAILABLE", is_enabled=True)]
+        )
+        net.get_route_table.return_value = SimpleNamespace(
+            data=SimpleNamespace(route_rules=[SimpleNamespace(destination="0.0.0.0/0", network_entity_id="igw1")])
+        )
+        net.get_security_list.return_value = SimpleNamespace(
+            data=SimpleNamespace(
+                ingress_security_rules=[SimpleNamespace(protocol="all", source="0.0.0.0/0")],
+                egress_security_rules=[SimpleNamespace(protocol="all", destination="0.0.0.0/0")],
+            )
+        )
+        client = self._wrap(net)
+        self.assertTrue(inspect_public_network(client, "t")["ready"])
+        self.assertEqual(ensure_public_network_ready(client, "t")["actions_taken"], [])
+        net.update_route_table.assert_not_called()
+        net.update_security_list.assert_not_called()
+
+
+class TestOciBillingAndAuthUtils(unittest.TestCase):
+    def test_auth_utils(self) -> None:
+        pem, fp = _generate_test_rsa_pem_and_fp()
+        self.assertTrue(verify_pem_matches_fingerprint(pem, fp))
+        self.assertFalse(verify_pem_matches_fingerprint(pem, "00:11:22"))
+        cfg = f"[DEFAULT]\nuser=u\nfingerprint={fp}\ntenancy=t\nregion=ap-tokyo-1\nkey_file=<TODO>\n"
+        self.assertEqual(parse_oci_config_text(cfg)["region"], "ap-tokyo-1")
+
+    def test_billing_credit_and_30d_fallback(self) -> None:
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        cfg = {"tenancy": "t", "user": "u", "region": "ap-tokyo-1"}
+
+        sub = MagicMock()
+        sub.list_subscribed_services.return_value = SimpleNamespace(
+            data=[SimpleNamespace(available_amount="250.0", currency=SimpleNamespace(iso_code="USD"), time_end=now + timedelta(days=15))]
+        )
+        c1 = MagicMock()
+        c1.get_raw_config_and_oci.return_value = (cfg, SimpleNamespace(onesubscription=SimpleNamespace(SubscribedServiceClient=lambda _: sub), identity=SimpleNamespace(IdentityClient=lambda _: MagicMock())))
+        self.assertTrue(check_trial_credit_eligibility(c1, now_utc=now)["eligible"])
+
+        sub_fail = MagicMock()
+        sub_fail.list_subscribed_services.side_effect = RuntimeError("404")
+        id_old = MagicMock()
+        id_old.get_compartment.return_value = SimpleNamespace(data=SimpleNamespace(time_created=now - timedelta(days=40)))
+        id_old.get_user.return_value = SimpleNamespace(data=SimpleNamespace(time_created=now - timedelta(days=40)))
+        c2 = MagicMock()
+        c2.get_raw_config_and_oci.return_value = (cfg, SimpleNamespace(onesubscription=SimpleNamespace(SubscribedServiceClient=lambda _: sub_fail), identity=SimpleNamespace(IdentityClient=lambda _: id_old)))
+        self.assertFalse(check_trial_credit_eligibility(c2, now_utc=now)["eligible"])
+
+
+class TestNodeStoreMultiUser(unittest.TestCase):
+    def test_isolation_token_rotation_revocation_and_offline_detection(self) -> None:
+        now = datetime(2026, 12, 29, 10, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = NodeStore(tmp)
+            with self.assertRaises(ValueError):
+                store.create_node("../1", "n1", "tok")
+            with self.assertRaises(ValueError):
+                store.create_node(1001, "../bad", "tok")
+
+            store.create_node(1001, "tokyo1", "tok_u1_a")
+            store.create_node(2002, "tokyo1", "tok_u2_a")
+            self.assertEqual(store.resolve_token("tok_u1_a")["owner_id"], "1001")
+            self.assertEqual(store.resolve_token("tok_u2_a")["owner_id"], "2002")
+
+            # Token rotation invalidates old token
+            store.rotate_node_token(1001, "tokyo1", "tok_u1_b")
+            self.assertIsNone(store.resolve_token("tok_u1_a"))
+            self.assertEqual(store.resolve_token("tok_u1_b")["owner_id"], "1001")
+
+            # Stale running node detection
+            store.update_node_report(
+                1001,
+                "tokyo1",
+                {
+                    "status": "RUNNING",
+                    "total_attempts": 10,
+                    "received_at": (now - timedelta(minutes=90)).isoformat(),
+                },
+            )
+            stale = store.find_stale_running_nodes(75.0, now_utc=now)
+            self.assertEqual([n["node_name"] for n in stale], ["tokyo1"])
+            store.mark_offline_alerted(1001, "tokyo1")
+            self.assertEqual(store.find_stale_running_nodes(75.0, now_utc=now), [])
+
+            # Dynamic auth
+            self.assertFalse(store.is_user_authorized(2002, admin_ids={999}, static_allowed_ids=set()))
+            store.grant_user(2002, granted_by=999, label="friend")
+            self.assertTrue(store.is_user_authorized(2002, admin_ids={999}, static_allowed_ids=set()))
+            self.assertTrue(store.revoke_user(2002))
+            self.assertFalse(store.is_user_authorized(2002, admin_ids={999}, static_allowed_ids=set()))
+
+            # Delete revokes token strictly for that user
+            self.assertTrue(store.delete_node(1001, "tokyo1"))
+            self.assertIsNone(store.resolve_token("tok_u1_b"))
+            self.assertEqual(store.resolve_token("tok_u2_a")["owner_id"], "2002")
+
+
+class TestReportServerAndRelay(unittest.TestCase):
+    def test_end_to_end_relay_silent_heartbeat_and_no_secret_on_disk(self) -> None:
+        relayed_events: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            store = NodeStore(Path(tmp) / "bot_data")
+            token = "agent_secret_token_999"
+            store.create_node(1001, "tokyo1", token)
+
+            srv = StatusReportServer(
+                store=store,
+                host="127.0.0.1",
+                port=0,
+                notify_callback=relayed_events.append,
+            )
+            srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.actual_port}"
+                # Health check
+                with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+
+                # Unauthorized rejected
+                for path in ("/api/report", "/api/notify"):
+                    req = urllib.request.Request(
+                        f"{base}{path}",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json", "Authorization": "Bearer bad"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 401)
+
+                # Setup jump host config in relay mode (NO Telegram Bot Token on jump host!)
+                priv_key = Path(tmp) / "oci_target_ed25519"
+                priv_key.write_text("TOP_SECRET_SSH_PRIVATE_KEY_BODY", encoding="utf-8")
+
+                cfg = AppConfig(
+                    account_label="tokyo1",
+                    instance=InstanceConfig(
+                        display_name="oci-arm-free",
+                        compartment_id="ocid1.tenancy..t",
+                        availability_domains=["AD-1"],
+                        subnet_id="ocid1.subnet..s",
+                        image_id="ocid1.image..i",
+                        shape=ARM_SHAPE,
+                        ocpus=4,
+                        memory_in_gbs=24,
+                        boot_volume_size_in_gbs=150,
+                        ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                        ssh_private_key_file=str(priv_key),
+                        login_mode="both",
+                    ),
+                    rate_limit=RateLimitConfig(heartbeat_interval_hours=24),
+                    telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+                    report=ReportConfig(
+                        bot_url=base,
+                        token=token,
+                        node_name="tokyo1",
+                        heartbeat_push_minutes=30.0,
+                        enable_oci_tags=False,
+                    ),
+                    runtime=RuntimeConfig(
+                        state_dir=str(Path(tmp) / "runner_state"),
+                        log_file=str(Path(tmp) / "runner_logs" / "l.log"),
+                    ),
+                )
+                self.assertEqual(validate_config(cfg), [])
+
+                relay = BotRelayNotifier(bot_url=base, token=token, node_name="tokyo1")
+                oci_client = MagicMock()
+                oci_client.preflight_check.return_value = (["AD-1"], [])
+                oci_client.find_existing_instance.return_value = None
+                oci_client.launch_instance.side_effect = [
+                    FakeCapErr(),
+                    FakeCapErr(),
+                    FakeCapErr(),
+                    {
+                        "id": "ocid1.inst..arm1",
+                        "display_name": "oci-arm-free",
+                        "availability_domain": "AD-1",
+                        "shape": ARM_SHAPE,
+                        "lifecycle_state": "PROVISIONING",
+                        "login_user": "ubuntu",
+                        "login_password": "UltraSecretPassword!1",
+                    },
+                ]
+                oci_client.wait_and_get_instance_ips.return_value = {
+                    "lifecycle_state": "RUNNING",
+                    "public_ip": "198.51.100.7",
+                    "private_ip": "10.0.0.2",
+                }
+                # Advance clock by only 2 minutes per retry (< 30 min silent push interval)
+                ticks = iter([0.0, 120.0, 240.0, 360.0, 480.0, 600.0, 720.0])
+                svc = LauncherService(
+                    cfg=cfg,
+                    oci_client=oci_client,
+                    notifier=relay,
+                    sleep_fn=lambda _: None,
+                    clock_fn=lambda: next(ticks, 800.0),
+                )
+                self.assertEqual(svc.run(), EXIT_SUCCESS)
+
+                # Relay received: started, target_success (with password), document (with private key)
+                events = [e["event"] for e in relayed_events]
+                self.assertIn("started", events)
+                self.assertIn("target_success", events)
+                self.assertIn("document", events)
+                doc_evt = next(e for e in relayed_events if e["event"] == "document")
+                self.assertEqual(doc_evt["document"]["bytes"], b"TOP_SECRET_SSH_PRIVATE_KEY_BODY")
+                succ_evt = next(e for e in relayed_events if e["event"] == "target_success")
+                self.assertIn("UltraSecretPassword!1", succ_evt["text"])
+
+                # CRITICAL: Verify neither private key nor password was written to Bot disk!
+                bot_data_text = "".join(
+                    p.read_text(encoding="utf-8", errors="ignore")
+                    for p in (Path(tmp) / "bot_data").rglob("*")
+                    if p.is_file()
+                )
+                self.assertNotIn("TOP_SECRET_SSH_PRIVATE_KEY_BODY", bot_data_text)
+                self.assertNotIn("UltraSecretPassword!1", bot_data_text)
+
+                # Verify Bot status card renders completed spec & IP cleanly
+                node = store.get_node(1001, "tokyo1")
+                self.assertEqual(node["status"], "COMPLETED")
+                self.assertEqual(node["total_attempts"], 4)
+                card = bot._format_node_card(node, detailed=True)
+                self.assertIn("已完成 (1)", card)
+                self.assertIn("ARM (4C/24G/150G盘)", card)
+                self.assertIn("198.51.100.7", card)
+
+                # Token revocation blocks further pushes
+                store.delete_node(1001, "tokyo1")
+                revoked_req = urllib.request.Request(
+                    f"{base}/api/report",
+                    data=b'{"status":"RUNNING"}',
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(revoked_req, timeout=5)
+                self.assertEqual(ctx2.exception.code, 401)
+            finally:
+                srv.stop()
+
+
+class TestSetupWizardHelpers(unittest.TestCase):
+    def test_build_node_config_roundtrip_yaml(self) -> None:
+        cfg_dict = build_node_config_dict(
+            node_name="tokyo1",
+            compartment_id="ocid1.tenancy..t",
+            subnet_id="ocid1.subnet..s",
+            availability_domains=["AD-1"],
+            targets=PRESETS["arm_amd_default"].targets,
+            login_mode="both",
+            bot_url="https://oci.example.com",
+            token="tok123",
+        )
+        self.assertFalse(cfg_dict["telegram"]["enabled"])
+        self.assertEqual(cfg_dict["report"]["bot_url"], "https://oci.example.com")
+        self.assertEqual(cfg_dict["report"]["heartbeat_push_minutes"], 30.0)
+        self.assertEqual(cfg_dict["rate_limit"]["heartbeat_interval_hours"], 24.0)
+        self.assertTrue(cfg_dict["enforce_free_tier_limits"])
+
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "config.yaml"
+            p.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            loaded = load_config(str(p))
+            self.assertEqual(loaded.report.resolved_report_url, "https://oci.example.com/api/report")
+            self.assertEqual(len(loaded.effective_targets()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

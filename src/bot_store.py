@@ -1,4 +1,4 @@
-"""Multi-user isolated credential, authorization, and runner-VM store for the Telegram Bot."""
+"""Zero-OCI multi-user isolated node & authorization store for the pure-monitor Telegram Bot."""
 
 from __future__ import annotations
 
@@ -6,19 +6,33 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 OWNER_ID_RE = re.compile(r"^[0-9]{1,20}$")
-ACCOUNT_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
-REQUIRED_OCI_KEYS = ("user", "fingerprint", "tenancy", "region")
+NODE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return _utc_now().isoformat()
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
 
 
 def validate_owner_id(owner_id: int | str) -> str:
@@ -28,62 +42,11 @@ def validate_owner_id(owner_id: int | str) -> str:
     return cleaned
 
 
-def validate_account_name(name: str) -> str:
+def validate_node_name(name: str) -> str:
     cleaned = name.strip()
-    if not ACCOUNT_NAME_RE.match(cleaned):
-        raise ValueError(
-            "账号别名只能包含字母、数字、下划线或连字符，长度 1~32 位"
-        )
+    if not NODE_NAME_RE.match(cleaned):
+        raise ValueError("节点别名只能包含字母、数字、下划线或连字符，长度 1~32 位")
     return cleaned
-
-
-def parse_oci_config_text(text: str) -> dict[str, str]:
-    """Parse OCI [DEFAULT] config snippet into a dict and validate required fields."""
-    values: dict[str, str] = {}
-    in_default = False
-    has_section_header = False
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            has_section_header = True
-            in_default = line[1:-1].strip().upper() == "DEFAULT"
-            continue
-        if has_section_header and not in_default:
-            continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            k = k.strip().lower()
-            v = v.strip()
-            if "#" in v:
-                v = v.split("#", 1)[0].strip()
-            if k:
-                values[k] = v
-
-    missing = [k for k in REQUIRED_OCI_KEYS if not values.get(k)]
-    if missing:
-        raise ValueError(f"OCI 配置缺少必需字段: {', '.join(missing)}")
-    return values
-
-
-def verify_pem_matches_fingerprint(pem_bytes: bytes, expected_fingerprint: str) -> bool:
-    """Verify an OCI API private key PEM matches the MD5 SPKI fingerprint in config."""
-    try:
-        from cryptography.hazmat.primitives import serialization
-    except ImportError as exc:
-        raise RuntimeError(
-            "未安装 cryptography 库，请先执行: pip install -r requirements-bot.txt"
-        ) from exc
-
-    key = serialization.load_pem_private_key(pem_bytes, password=None)
-    der = key.public_key().public_bytes(
-        serialization.Encoding.DER,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    computed = ":".join(f"{b:02x}" for b in hashlib.md5(der).digest())
-    return computed.lower() == expected_fingerprint.strip().lower()
 
 
 def _chmod_safe(path: Path, mode: int) -> None:
@@ -110,17 +73,21 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
-class AccountStore:
-    """Manages per-user isolated directories under <data_dir>/users/<owner_id>/accounts/<name>/."""
+class NodeStore:
+    """Stores strictly monitor metadata & SHA-256 hashed node tokens. Never stores OCI credentials."""
 
     def __init__(self, data_dir: str | Path) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.users_dir = self.data_dir / "users"
         self.users_file = self.data_dir / "users.json"
-        self.tokens_file = self.data_dir / "report_tokens.json"
+        self.tokens_file = self.data_dir / "node_tokens.json"
         self.users_dir.mkdir(parents=True, exist_ok=True)
         _chmod_safe(self.data_dir, 0o700)
         _chmod_safe(self.users_dir, 0o700)
+
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     # --- Dynamic user authorization ---
     def list_granted_users(self) -> dict[str, dict[str, Any]]:
@@ -174,122 +141,7 @@ class AccountStore:
             return True
         return uid_str in self.list_granted_users()
 
-    # --- Per-user isolated paths ---
-    def _user_accounts_dir(self, owner_id: int | str) -> Path:
-        uid = validate_owner_id(owner_id)
-        acc_root = (self.users_dir / uid / "accounts").resolve()
-        if self.users_dir not in acc_root.parents:
-            raise ValueError("非法用户目录路径")
-        return acc_root
-
-    def _account_dir(self, owner_id: int | str, name: str) -> Path:
-        acc_root = self._user_accounts_dir(owner_id)
-        safe = validate_account_name(name)
-        acc_dir = (acc_root / safe).resolve()
-        if acc_root not in acc_dir.parents:
-            raise ValueError("非法账号路径")
-        return acc_dir
-
-    # --- Account CRUD ---
-    def save_account(
-        self,
-        owner_id: int | str,
-        name: str,
-        oci_config_text: str,
-        pem_bytes: bytes,
-        verify_fingerprint: bool = True,
-    ) -> dict[str, Any]:
-        uid = validate_owner_id(owner_id)
-        safe_name = validate_account_name(name)
-        parsed = parse_oci_config_text(oci_config_text)
-        if verify_fingerprint and not verify_pem_matches_fingerprint(
-            pem_bytes, parsed["fingerprint"]
-        ):
-            raise ValueError("API 私钥 (.pem) 与配置中的 fingerprint 不匹配！")
-
-        acc_dir = self._account_dir(uid, safe_name)
-        acc_dir.mkdir(parents=True, exist_ok=True)
-        _chmod_safe(acc_dir.parent.parent, 0o700)
-        _chmod_safe(acc_dir.parent, 0o700)
-        _chmod_safe(acc_dir, 0o700)
-
-        pem_path = acc_dir / "api_key.pem"
-        pem_path.write_bytes(pem_bytes)
-        _chmod_safe(pem_path, 0o600)
-
-        norm_cfg = (
-            "[DEFAULT]\n"
-            f"user={parsed['user']}\n"
-            f"fingerprint={parsed['fingerprint']}\n"
-            f"tenancy={parsed['tenancy']}\n"
-            f"region={parsed['region']}\n"
-            f"key_file={pem_path}\n"
-        )
-        cfg_path = acc_dir / "oci_config"
-        cfg_path.write_text(norm_cfg, encoding="utf-8")
-        _chmod_safe(cfg_path, 0o600)
-
-        meta = {
-            "owner_id": uid,
-            "name": safe_name,
-            "region": parsed["region"],
-            "tenancy": parsed["tenancy"],
-            "user": parsed["user"],
-            "fingerprint": parsed["fingerprint"],
-            "created_at": _utc_now_iso(),
-        }
-        _atomic_write_json(acc_dir / "meta.json", meta)
-        runners_path = acc_dir / "runners.json"
-        if not runners_path.exists():
-            _atomic_write_json(runners_path, [])
-        return meta
-
-    def get_account(self, owner_id: int | str, name: str) -> dict[str, Any]:
-        acc_dir = self._account_dir(owner_id, name)
-        meta_path = acc_dir / "meta.json"
-        cfg_path = acc_dir / "oci_config"
-        pem_path = acc_dir / "api_key.pem"
-        if not meta_path.is_file() or not cfg_path.is_file() or not pem_path.is_file():
-            raise FileNotFoundError(f"账号不存在或文件不完整: {name}")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        return {
-            **meta,
-            "dir": str(acc_dir),
-            "oci_config_path": str(cfg_path),
-            "oci_config_text": cfg_path.read_text(encoding="utf-8"),
-            "pem_path": str(pem_path),
-            "pem_text": pem_path.read_text(encoding="utf-8"),
-        }
-
-    def list_accounts(self, owner_id: int | str) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        acc_root = self._user_accounts_dir(owner_id)
-        if not acc_root.is_dir():
-            return results
-        for child in sorted(acc_root.iterdir()):
-            meta_path = child / "meta.json"
-            if child.is_dir() and meta_path.is_file():
-                try:
-                    results.append(json.loads(meta_path.read_text(encoding="utf-8")))
-                except Exception:
-                    continue
-        return results
-
-    def count_user_accounts(self, owner_id: int | str) -> int:
-        try:
-            return len(self.list_accounts(owner_id))
-        except ValueError:
-            return 0
-
-    def delete_account(self, owner_id: int | str, name: str) -> bool:
-        acc_dir = self._account_dir(owner_id, name)
-        if not acc_dir.exists():
-            return False
-        self.revoke_runner_tokens(owner_id, name)
-        shutil.rmtree(acc_dir)
-        return True
-
-    # --- Push report token registry (SHA-256 hashed) & local live status ---
+    # --- Token registry ---
     def _load_tokens(self) -> dict[str, dict[str, Any]]:
         if not self.tokens_file.is_file():
             return {}
@@ -299,56 +151,12 @@ class AccountStore:
         except Exception:
             return {}
 
-    @staticmethod
-    def _hash_token(token: str) -> str:
-        return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-    def register_report_token(
-        self,
-        token: str,
-        owner_id: int | str,
-        account_name: str,
-        runner_name: str,
-        instance_id: str = "",
-    ) -> None:
-        uid = validate_owner_id(owner_id)
-        safe_acc = validate_account_name(account_name)
-        tokens = self._load_tokens()
-        tokens[self._hash_token(token)] = {
-            "owner_id": uid,
-            "account_name": safe_acc,
-            "runner_name": runner_name,
-            "instance_id": instance_id,
-            "created_at": _utc_now_iso(),
-        }
-        _atomic_write_json(self.tokens_file, tokens)
-        _chmod_safe(self.tokens_file, 0o600)
-
-    def resolve_report_token(self, token: str) -> dict[str, Any] | None:
-        if not token:
-            return None
-        return self._load_tokens().get(self._hash_token(token))
-
-    def revoke_runner_tokens(
-        self,
-        owner_id: int | str,
-        account_name: str,
-        instance_id: str = "",
-        runner_name: str = "",
-    ) -> int:
-        uid = validate_owner_id(owner_id)
-        safe_acc = validate_account_name(account_name)
+    def _revoke_node_tokens(self, owner_id: str, node_name: str) -> int:
         tokens = self._load_tokens()
         kept: dict[str, dict[str, Any]] = {}
         removed = 0
         for th, rec in tokens.items():
-            same_acc = rec.get("owner_id") == uid and rec.get("account_name") == safe_acc
-            match_runner = (
-                (not instance_id and not runner_name)
-                or (instance_id and rec.get("instance_id") == instance_id)
-                or (runner_name and rec.get("runner_name") == runner_name)
-            )
-            if same_acc and match_runner:
+            if rec.get("owner_id") == owner_id and rec.get("node_name") == node_name:
                 removed += 1
             else:
                 kept[th] = rec
@@ -357,90 +165,192 @@ class AccountStore:
             _chmod_safe(self.tokens_file, 0o600)
         return removed
 
-    def save_live_status(
+    def _register_token(self, token: str, owner_id: str, node_name: str) -> None:
+        tokens = self._load_tokens()
+        tokens[self._hash_token(token)] = {
+            "owner_id": owner_id,
+            "node_name": node_name,
+            "created_at": _utc_now_iso(),
+        }
+        _atomic_write_json(self.tokens_file, tokens)
+        _chmod_safe(self.tokens_file, 0o600)
+
+    def resolve_token(self, token: str) -> dict[str, Any] | None:
+        if not token:
+            return None
+        return self._load_tokens().get(self._hash_token(token))
+
+    # --- Per-user isolated node paths ---
+    def _user_nodes_dir(self, owner_id: int | str) -> Path:
+        uid = validate_owner_id(owner_id)
+        nd = (self.users_dir / uid / "nodes").resolve()
+        if self.users_dir not in nd.parents:
+            raise ValueError("非法用户目录路径")
+        return nd
+
+    def _node_file(self, owner_id: int | str, node_name: str) -> Path:
+        nd = self._user_nodes_dir(owner_id)
+        safe = validate_node_name(node_name)
+        fp = (nd / f"{safe}.json").resolve()
+        if nd not in fp.parents:
+            raise ValueError("非法节点路径")
+        return fp
+
+    # --- Node CRUD ---
+    def create_node(
+        self, owner_id: int | str, node_name: str, token: str
+    ) -> dict[str, Any]:
+        uid = validate_owner_id(owner_id)
+        safe_name = validate_node_name(node_name)
+        fp = self._node_file(uid, safe_name)
+        if fp.exists():
+            raise ValueError(f"节点 {safe_name} 已存在，请换一个别名或先移除旧节点")
+
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        _chmod_safe(fp.parent.parent, 0o700)
+        _chmod_safe(fp.parent, 0o700)
+
+        record = {
+            "owner_id": uid,
+            "node_name": safe_name,
+            "created_at": _utc_now_iso(),
+            "status": "PENDING_SETUP",
+            "current_target": "",
+            "total_attempts": 0,
+            "target_attempts": 0,
+            "rate_limit_hits": 0,
+            "done_progress": "",
+            "last_status": "",
+            "started_at": "",
+            "updated_at": "",
+            "received_at": "",
+            "completed_targets": [],
+            "pending_targets": [],
+            "offline_alerted": False,
+        }
+        _atomic_write_json(fp, record)
+        _chmod_safe(fp, 0o600)
+        self._register_token(token, uid, safe_name)
+        return record
+
+    def rotate_node_token(
+        self, owner_id: int | str, node_name: str, new_token: str
+    ) -> dict[str, Any]:
+        uid = validate_owner_id(owner_id)
+        safe_name = validate_node_name(node_name)
+        node = self.get_node(uid, safe_name)
+        self._revoke_node_tokens(uid, safe_name)
+        self._register_token(new_token, uid, safe_name)
+        return node
+
+    def get_node(self, owner_id: int | str, node_name: str) -> dict[str, Any]:
+        fp = self._node_file(owner_id, node_name)
+        if not fp.is_file():
+            raise FileNotFoundError(f"节点不存在: {node_name}")
+        return json.loads(fp.read_text(encoding="utf-8"))
+
+    def list_nodes(self, owner_id: int | str) -> list[dict[str, Any]]:
+        nd = self._user_nodes_dir(owner_id)
+        if not nd.is_dir():
+            return []
+        results: list[dict[str, Any]] = []
+        for fp in sorted(nd.glob("*.json")):
+            try:
+                results.append(json.loads(fp.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+        return results
+
+    def count_user_nodes(self, owner_id: int | str) -> int:
+        try:
+            return len(self.list_nodes(owner_id))
+        except ValueError:
+            return 0
+
+    def delete_node(self, owner_id: int | str, node_name: str) -> bool:
+        uid = validate_owner_id(owner_id)
+        safe_name = validate_node_name(node_name)
+        fp = self._node_file(uid, safe_name)
+        self._revoke_node_tokens(uid, safe_name)
+        if not fp.exists():
+            return False
+        fp.unlink()
+        return True
+
+    def update_node_report(
         self,
         owner_id: int | str,
-        account_name: str,
-        runner_key: str,
-        payload: dict[str, Any],
-    ) -> None:
-        acc_dir = self._account_dir(owner_id, account_name)
-        status_path = acc_dir / "live_status.json"
-        data: dict[str, Any] = {}
-        if status_path.is_file():
-            try:
-                loaded = json.loads(status_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-            except Exception:
-                data = {}
-        data[str(runner_key)] = payload
-        _atomic_write_json(status_path, data)
-        _chmod_safe(status_path, 0o600)
-
-    def get_live_statuses(
-        self, owner_id: int | str, account_name: str
-    ) -> dict[str, dict[str, Any]]:
-        acc_dir = self._account_dir(owner_id, account_name)
-        status_path = acc_dir / "live_status.json"
-        if not status_path.is_file():
-            return {}
-        try:
-            loaded = json.loads(status_path.read_text(encoding="utf-8"))
-            return loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            return {}
-
-    # --- Runner tracking ---
-    def add_runner(
-        self, owner_id: int | str, account_name: str, record: dict[str, Any]
-    ) -> None:
+        node_name: str,
+        report_data: dict[str, Any],
+    ) -> dict[str, Any]:
         uid = validate_owner_id(owner_id)
-        acc_dir = self._account_dir(uid, account_name)
-        runners_path = acc_dir / "runners.json"
-        runners: list[dict[str, Any]] = []
-        if runners_path.is_file():
-            runners = json.loads(runners_path.read_text(encoding="utf-8"))
-        entry = {
-            **record,
-            "owner_id": uid,
-            "account_name": account_name,
-            "recorded_at": record.get("recorded_at") or _utc_now_iso(),
-            "status": record.get("status") or "ACTIVE",
-        }
-        runners.append(entry)
-        _atomic_write_json(runners_path, runners)
+        safe_name = validate_node_name(node_name)
+        fp = self._node_file(uid, safe_name)
+        try:
+            node = json.loads(fp.read_text(encoding="utf-8")) if fp.is_file() else {}
+        except Exception:
+            node = {}
 
-    def list_runners(
-        self, owner_id: int | str, account_name: str | None = None
+        node.update(
+            {
+                "owner_id": uid,
+                "node_name": safe_name,
+                "created_at": node.get("created_at") or _utc_now_iso(),
+                "status": report_data.get("status", "RUNNING"),
+                "current_target": report_data.get("current_target", ""),
+                "total_attempts": int(report_data.get("total_attempts", 0) or 0),
+                "target_attempts": int(report_data.get("target_attempts", 0) or 0),
+                "rate_limit_hits": int(report_data.get("rate_limit_hits", 0) or 0),
+                "done_progress": report_data.get("done_progress", ""),
+                "last_status": report_data.get("last_status", ""),
+                "started_at": report_data.get("started_at") or node.get("started_at", ""),
+                "updated_at": report_data.get("updated_at", ""),
+                "received_at": report_data.get("received_at") or _utc_now_iso(),
+                "completed_targets": list(report_data.get("completed_targets") or []),
+                "pending_targets": list(report_data.get("pending_targets") or []),
+                "offline_alerted": False,
+            }
+        )
+        _atomic_write_json(fp, node)
+        _chmod_safe(fp, 0o600)
+        return node
+
+    def find_stale_running_nodes(
+        self,
+        offline_minutes: float,
+        now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        if account_name:
-            acc_dir = self._account_dir(owner_id, account_name)
-            runners_path = acc_dir / "runners.json"
-            if not runners_path.is_file():
-                return []
-            return json.loads(runners_path.read_text(encoding="utf-8"))
+        now = now_utc or _utc_now()
+        stale: list[dict[str, Any]] = []
+        if not self.users_dir.is_dir():
+            return stale
+        for user_dir in self.users_dir.iterdir():
+            nd = user_dir / "nodes"
+            if not nd.is_dir():
+                continue
+            for fp in nd.glob("*.json"):
+                try:
+                    node = json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if node.get("status") not in ("RUNNING", "RATE_LIMITED"):
+                    continue
+                if node.get("offline_alerted"):
+                    continue
+                recv = _parse_iso_utc(node.get("received_at"))
+                if not recv:
+                    continue
+                age_minutes = (now - recv).total_seconds() / 60.0
+                if age_minutes >= offline_minutes:
+                    node["age_minutes"] = age_minutes
+                    stale.append(node)
+        return stale
 
-        all_runners: list[dict[str, Any]] = []
-        for acc in self.list_accounts(owner_id):
-            all_runners.extend(self.list_runners(owner_id, acc["name"]))
-        return all_runners
-
-    def mark_runner_terminated(
-        self, owner_id: int | str, account_name: str, instance_id: str
-    ) -> bool:
-        acc_dir = self._account_dir(owner_id, account_name)
-        runners_path = acc_dir / "runners.json"
-        if not runners_path.is_file():
-            return False
-        runners = json.loads(runners_path.read_text(encoding="utf-8"))
-        updated = False
-        for r in runners:
-            if r.get("instance_id") == instance_id:
-                r["status"] = "TERMINATED"
-                r["terminated_at"] = _utc_now_iso()
-                updated = True
-        if updated:
-            _atomic_write_json(runners_path, runners)
-            self.revoke_runner_tokens(owner_id, account_name, instance_id=instance_id)
-        return updated
+    def mark_offline_alerted(self, owner_id: int | str, node_name: str) -> None:
+        fp = self._node_file(owner_id, node_name)
+        if not fp.is_file():
+            return
+        node = json.loads(fp.read_text(encoding="utf-8"))
+        node["offline_alerted"] = True
+        _atomic_write_json(fp, node)
+        _chmod_safe(fp, 0o600)

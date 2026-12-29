@@ -72,11 +72,30 @@ class RuntimeConfig:
 
 @dataclass
 class ReportConfig:
+    bot_url: str = ""
     webhook_url: str = ""
     token: str = ""
+    node_name: str = ""
     runner_name: str = ""
+    heartbeat_push_minutes: float = 30.0
     enable_oci_tags: bool = False
-    report_every_attempts: int = 5
+    report_every_attempts: int = 0
+
+    @property
+    def resolved_report_url(self) -> str:
+        if self.bot_url:
+            return f"{self.bot_url.rstrip('/')}/api/report"
+        return self.webhook_url.strip()
+
+    @property
+    def resolved_bot_url(self) -> str:
+        if self.bot_url:
+            return self.bot_url.rstrip("/")
+        url = self.webhook_url.strip().rstrip("/")
+        for suffix in ("/api/report", "/report"):
+            if url.endswith(suffix):
+                return url[: -len(suffix)]
+        return url
 
 
 @dataclass
@@ -237,12 +256,29 @@ def load_config(path: str) -> AppConfig:
         stop_if_instance_exists=bool(rt_raw.get("stop_if_instance_exists", True)),
     )
 
+    raw_bot_url = str(rep_raw.get("bot_url", "") or "").strip().rstrip("/")
+    raw_webhook = str(rep_raw.get("webhook_url", "") or "").strip()
+    if not raw_bot_url and raw_webhook:
+        norm = raw_webhook.rstrip("/")
+        for suffix in ("/api/report", "/report"):
+            if norm.endswith(suffix):
+                raw_bot_url = norm[: -len(suffix)]
+                break
+        else:
+            raw_bot_url = norm
+    node_name = str(
+        rep_raw.get("node_name") or rep_raw.get("runner_name") or ""
+    ).strip()
+
     rep_cfg = ReportConfig(
-        webhook_url=str(rep_raw.get("webhook_url", "")).strip(),
+        bot_url=raw_bot_url,
+        webhook_url=raw_webhook,
         token=str(rep_raw.get("token", "")).strip(),
-        runner_name=str(rep_raw.get("runner_name", "")).strip(),
+        node_name=node_name,
+        runner_name=node_name,
+        heartbeat_push_minutes=float(rep_raw.get("heartbeat_push_minutes", 30.0)),
         enable_oci_tags=bool(rep_raw.get("enable_oci_tags", False)),
-        report_every_attempts=max(1, int(rep_raw.get("report_every_attempts", 5))),
+        report_every_attempts=max(0, int(rep_raw.get("report_every_attempts", 0))),
     )
 
     return AppConfig(
@@ -366,10 +402,14 @@ def validate_config(cfg: AppConfig, require_instance_ids: bool = True) -> list[s
     if cfg.enforce_free_tier_limits:
         errors.extend(validate_free_tier_targets(targets))
 
+    has_relay = bool(cfg.report.resolved_bot_url and cfg.report.token)
     if cfg.telegram.enabled:
         if not cfg.telegram.bot_token:
             errors.append("telegram.enabled=true 时 telegram.bot_token 不能为空")
         if not cfg.telegram.chat_id:
             errors.append("telegram.enabled=true 时 telegram.chat_id 不能为空")
+    elif not has_relay:
+        # Allow running with neither telegram nor relay if user explicitly disables notifications
+        pass
 
     return errors

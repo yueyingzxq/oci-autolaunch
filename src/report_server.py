@@ -1,26 +1,28 @@
-"""Zero-dependency HTTP webhook receiver for jump-host status pushes."""
+"""Zero-dependency HTTP server receiving node telemetry pushes and in-memory Telegram relays."""
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 
-from .bot_store import AccountStore
+from .bot_store import NodeStore
 
 logger = logging.getLogger(__name__)
 
 MAX_REPORT_BODY_BYTES = 32768
+MAX_NOTIFY_BODY_BYTES = 131072
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _sanitize_report(raw: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_report(raw: dict[str, Any]) -> dict[str, Any]:
     def _int(val: Any) -> int:
         try:
             return max(0, int(val))
@@ -70,14 +72,13 @@ def _sanitize_report(raw: dict[str, Any], binding: dict[str, Any]) -> dict[str, 
         return out
 
     completed_clean = _clean_completed(
-        raw.get("completed_targets") if raw.get("completed_targets") is not None else raw.get("created_instances")
+        raw.get("completed_targets")
+        if raw.get("completed_targets") is not None
+        else raw.get("created_instances")
     )
     pending_clean = _clean_pending(raw.get("pending_targets"))
 
     return {
-        "runner_name": str(binding.get("runner_name") or raw.get("runner_name") or "")[:128],
-        "instance_id": str(binding.get("instance_id") or "")[:128],
-        "source": "push",
         "status": str(raw.get("status", "RUNNING"))[:32].upper(),
         "current_target": str(raw.get("current_target", ""))[:128],
         "total_attempts": _int(raw.get("total_attempts")),
@@ -88,26 +89,25 @@ def _sanitize_report(raw: dict[str, Any], binding: dict[str, Any]) -> dict[str, 
         "started_at": str(raw.get("started_at", ""))[:64],
         "updated_at": str(raw.get("updated_at", ""))[:64],
         "received_at": _utc_now_iso(),
-        "created_instances": completed_clean,
         "completed_targets": completed_clean,
         "pending_targets": pending_clean,
     }
 
 
 class StatusReportServer:
-    """Runs a background ThreadingHTTPServer receiving authenticated jump-host pushes."""
+    """Background ThreadingHTTPServer handling /health, /api/report, and /api/notify."""
 
     def __init__(
         self,
-        store: AccountStore,
-        host: str = "0.0.0.0",
+        store: NodeStore,
+        host: str = "127.0.0.1",
         port: int = 18765,
-        path: str = "/report",
+        notify_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.host = host
         self.port = int(port)
-        self.path = "/" + path.strip("/")
+        self.notify_callback = notify_callback
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -121,7 +121,7 @@ class StatusReportServer:
         if self._server is not None:
             return
         store = self.store
-        report_path = self.path
+        notify_cb = self.notify_callback
 
         class _Handler(BaseHTTPRequestHandler):
             def _send_json(self, code: int, obj: dict[str, Any]) -> None:
@@ -132,6 +132,37 @@ class StatusReportServer:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def _auth_binding(self) -> dict[str, Any] | None:
+                auth = self.headers.get("Authorization", "")
+                if not auth.startswith("Bearer "):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return None
+                token = auth[7:].strip()
+                binding = store.resolve_token(token)
+                if not binding:
+                    self._send_json(401, {"error": "invalid_token"})
+                    return None
+                return binding
+
+            def _read_json(self, max_bytes: int) -> dict[str, Any] | None:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "bad_content_length"})
+                    return None
+                if length <= 0 or length > max_bytes:
+                    self._send_json(413, {"error": "payload_too_large"})
+                    return None
+                body = self.rfile.read(length)
+                try:
+                    raw = json.loads(body.decode("utf-8"))
+                    if not isinstance(raw, dict):
+                        raise ValueError("not an object")
+                    return raw
+                except Exception:
+                    self._send_json(400, {"error": "invalid_json"})
+                    return None
+
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.split("?", 1)[0] == "/health":
                     self._send_json(200, {"ok": True})
@@ -139,47 +170,60 @@ class StatusReportServer:
                 self._send_json(404, {"error": "not_found"})
 
             def do_POST(self) -> None:  # noqa: N802
-                if self.path.split("?", 1)[0] != report_path:
-                    self._send_json(404, {"error": "not_found"})
+                route = self.path.split("?", 1)[0]
+                if route in ("/api/report", "/report"):
+                    binding = self._auth_binding()
+                    if not binding:
+                        return
+                    raw = self._read_json(MAX_REPORT_BODY_BYTES)
+                    if raw is None:
+                        return
+                    record = _sanitize_report(raw)
+                    store.update_node_report(
+                        binding["owner_id"], binding["node_name"], record
+                    )
+                    self._send_json(200, {"ok": True})
                     return
 
-                auth = self.headers.get("Authorization", "")
-                if not auth.startswith("Bearer "):
-                    self._send_json(401, {"error": "unauthorized"})
-                    return
-                token = auth[7:].strip()
-                binding = store.resolve_report_token(token)
-                if not binding:
-                    self._send_json(401, {"error": "invalid_token"})
+                if route == "/api/notify":
+                    binding = self._auth_binding()
+                    if not binding:
+                        return
+                    raw = self._read_json(MAX_NOTIFY_BODY_BYTES)
+                    if raw is None:
+                        return
+
+                    # Forward strictly in memory (never persist passwords or SSH keys!)
+                    event_payload: dict[str, Any] = {
+                        "owner_id": int(binding["owner_id"]),
+                        "node_name": binding["node_name"],
+                        "event": str(raw.get("event", "text"))[:40],
+                        "text": str(raw.get("text", "")),
+                    }
+                    doc_raw = raw.get("document")
+                    if isinstance(doc_raw, dict) and doc_raw.get("content_b64"):
+                        try:
+                            doc_bytes = base64.b64decode(doc_raw["content_b64"], validate=True)
+                        except Exception:
+                            self._send_json(400, {"error": "invalid_document_b64"})
+                            return
+                        event_payload["document"] = {
+                            "filename": str(doc_raw.get("filename", "key.pem"))[:128],
+                            "bytes": doc_bytes,
+                            "caption": str(doc_raw.get("caption", ""))[:1024],
+                        }
+
+                    if notify_cb is not None:
+                        try:
+                            notify_cb(event_payload)
+                        except Exception as exc:
+                            logger.error("转发通知回调失败: %s", exc)
+                            self._send_json(500, {"error": "relay_failed"})
+                            return
+                    self._send_json(200, {"ok": True})
                     return
 
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                except ValueError:
-                    self._send_json(400, {"error": "bad_content_length"})
-                    return
-                if length <= 0 or length > MAX_REPORT_BODY_BYTES:
-                    self._send_json(413, {"error": "payload_too_large"})
-                    return
-
-                body = self.rfile.read(length)
-                try:
-                    raw = json.loads(body.decode("utf-8"))
-                    if not isinstance(raw, dict):
-                        raise ValueError("not an object")
-                except Exception:
-                    self._send_json(400, {"error": "invalid_json"})
-                    return
-
-                record = _sanitize_report(raw, binding)
-                runner_key = binding.get("instance_id") or binding.get("runner_name") or "default"
-                store.save_live_status(
-                    binding["owner_id"],
-                    binding["account_name"],
-                    runner_key,
-                    record,
-                )
-                self._send_json(200, {"ok": True})
+                self._send_json(404, {"error": "not_found"})
 
             def log_message(self, format: str, *args: Any) -> None:
                 logger.debug("report_server: " + format, *args)
@@ -190,10 +234,9 @@ class StatusReportServer:
         )
         self._thread.start()
         logger.info(
-            "状态上报接收服务已启动: http://%s:%d%s",
+            "纯监控接收/中转服务已启动: http://%s:%d (GET /health, POST /api/report, POST /api/notify)",
             self.host,
             self.actual_port,
-            self.path,
         )
 
     def stop(self) -> None:

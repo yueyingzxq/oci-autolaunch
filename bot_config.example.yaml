@@ -1,35 +1,31 @@
-# Telegram 控制端机器人配置模板 / Scheme-B Multi-User Control Bot Config Template
-# 复制为 bot_config.yaml 后填写实际参数:
-#   cp bot_config.example.yaml bot_config.yaml && chmod 600 bot_config.yaml
+# OCI 零信任纯监控 Telegram Bot 配置模板
+# 推荐使用 ./deploy/install_bot.sh 一键配置（支持 HTTPS 域名 Caddy 反代或公网 IP 模式）
 
 telegram:
   # 控制端机器人 Token（来自 @BotFather）
   bot_token: ""
   # 管理员 Telegram User ID 列表（拥有 /grant、/revoke、/users 动态授权好友权限）
-  # 可在私聊中给机器人发 /myid 或找 @userinfobot 获取
   admin_user_ids: []
-  # 可选：静态授权好友 Telegram User ID 列表（也可在运行时由管理员用 /grant <UserID> 添加）
+  # 可选：静态授权好友 Telegram User ID 列表
   allowed_user_ids: []
   api_base: "https://api.telegram.org"
 
 storage:
-  # 多用户隔离存储目录: bot_data/users/<user_id>/accounts/<账号别名>/
+  # 仅存储节点监控状态、授权名单与 SHA-256 哈希后的 Token（绝不存储任何 OCI 私钥）
   data_dir: "./bot_data"
 
-# 跳板机主动推送接收服务（实现 /status 零 OCI API 调用，彻底降低多账号同 IP 关联特征）
 report_server:
   enabled: true
-  listen_host: "0.0.0.0"
+  # 启用 Caddy HTTPS 反代时填 "127.0.0.1"；无域名直连 IP 模式时填 "0.0.0.0"
+  listen_host: "127.0.0.1"
   listen_port: 18765
-  # 跳板机公网可访问的完整上报地址（必填，否则新跳板机不会启用主动推送）
-  # 示例: "http://<你的Bot服务器IP>:18765/report" 或 "https://report.example.com/report"
+  # 跳板机可访问的完整地址（不含末尾 /api/report）
+  # 域名模式: "https://oci.example.com"
+  # IP 模式:  "http://<Bot服务器公网IP>:18765"
   public_url: ""
 
-runner_defaults:
-  # 注入给临时 AMD 跳板机的防风控参数
-  min_interval_seconds: 75
-  max_interval_seconds: 115
-  heartbeat_interval_hours: 24
-  runner_boot_volume_gb: 50
-  # Cloud-Init 拉取的抢机代码压缩包地址（保持 user_data 仅 ~4KB，远低于 OCI 32000 字节上限）
-  code_archive_url: "https://github.com/yueyingzxq/oci-autolaunch/archive/refs/heads/main.tar.gz"
+monitor:
+  # 心跳超时多少分钟触发掉线私聊告警（节点默认每 30 分钟发 1 次静默心跳）
+  offline_alert_minutes: 75
+  # 后台巡检频率（分钟）
+  check_interval_minutes: 10
