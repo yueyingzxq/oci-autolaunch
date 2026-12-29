@@ -524,7 +524,14 @@ class OciClientWrapper:
         self._ensure_initialized()
         oci = self._oci
         models = oci.core.models
-        inst = cfg_or_target.instance if isinstance(cfg_or_target, AppConfig) else cfg_or_target
+        if isinstance(cfg_or_target, AppConfig):
+            inst = (
+                cfg_or_target.targets[0]
+                if cfg_or_target.targets
+                else cfg_or_target.instance
+            )
+        else:
+            inst = cfg_or_target
 
         shape_config = None
         if inst.shape.endswith(".Flex"):

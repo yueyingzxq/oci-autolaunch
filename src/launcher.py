@@ -919,8 +919,8 @@ class LauncherService:
             attempts = prev_attempts + 1
             stats["total_attempts"] += 1
             stats["target_attempts"][target.display_name] = attempts
-            # Legacy single-target passes AppConfig to launch_instance; multi-target passes InstanceConfig
-            launch_arg: Any = target if is_multi else self.cfg
+            # Legacy configs (no targets list) pass AppConfig; targets-based configs (including 1-item) pass InstanceConfig
+            launch_arg: Any = target if self.cfg.targets else self.cfg
 
             logger.info(
                 "[%d/%d %s | 本目标第 %d 次 | 累计第 %d 次] 尝试创建实例 (%s)...",

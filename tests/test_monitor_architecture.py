@@ -549,6 +549,110 @@ class TestSetupWizardHelpers(unittest.TestCase):
             self.assertEqual(loaded.report.report_every_attempts, 1)
             self.assertEqual(len(loaded.effective_targets()), 2)
 
+    def test_single_item_targets_list_passes_target_with_resolved_image(self) -> None:
+        import yaml
+        from src.oci_client import OciClientWrapper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pub = Path(tmp) / "id.pub"
+            pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host", encoding="utf-8")
+            cfg_dict = build_node_config_dict(
+                node_name="arm-relaunch",
+                compartment_id="ocid1.tenancy..t",
+                subnet_id="ocid1.subnet..s",
+                availability_domains=["AD-1"],
+                targets=[TargetSpec("oci-arm-free", ARM_SHAPE, 4, 24, 150)],
+                login_mode="ssh_key",
+                ssh_public_key_file=str(pub),
+                ssh_private_key_file=str(Path(tmp) / "missing.key"),
+            )
+            cfg_dict["runtime"]["state_dir"] = str(Path(tmp) / "state")
+            cfg_dict["runtime"]["log_file"] = str(Path(tmp) / "logs" / "l.log")
+            p = Path(tmp) / "config.yaml"
+            p.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            cfg = load_config(str(p))
+
+            self.assertEqual(cfg.instance.image_id, "")
+            self.assertEqual(len(cfg.targets), 1)
+            self.assertEqual(cfg.targets[0].boot_volume_size_in_gbs, 150)
+
+            seen_args: list[object] = []
+
+            def _fake_preflight(c: AppConfig):
+                # Mirrors OciClientWrapper.preflight_check resolving image on c.targets[0]
+                c.targets[0].image_id = "ocid1.image..resolved_arm"
+                return ["AD-1"], []
+
+            def _fake_launch(arg, ad, ssh_key):
+                seen_args.append(arg)
+                return {
+                    "id": "ocid1.instance..arm_ok",
+                    "display_name": "oci-arm-free",
+                    "availability_domain": ad,
+                    "shape": ARM_SHAPE,
+                    "lifecycle_state": "PROVISIONING",
+                }
+
+            oci_client = MagicMock()
+            oci_client.preflight_check.side_effect = _fake_preflight
+            oci_client.find_existing_instance.return_value = None
+            oci_client.launch_instance.side_effect = _fake_launch
+            oci_client.wait_and_get_instance_ips.return_value = {
+                "lifecycle_state": "RUNNING",
+                "public_ip": "198.51.100.55",
+            }
+            notifier = MagicMock()
+            svc = LauncherService(
+                cfg=cfg,
+                oci_client=oci_client,
+                notifier=notifier,
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 100.0,
+            )
+            self.assertEqual(svc.run(), EXIT_SUCCESS)
+            self.assertEqual(len(seen_args), 1)
+            self.assertIs(seen_args[0], cfg.targets[0])
+            self.assertEqual(seen_args[0].image_id, "ocid1.image..resolved_arm")
+            self.assertEqual(seen_args[0].boot_volume_size_in_gbs, 150)
+
+            # Defense-in-depth: OciClientWrapper.launch_instance also reads cfg.targets[0] if passed AppConfig
+            wrapper = OciClientWrapper("~/.oci/config", "DEFAULT")
+            captured_details: list[object] = []
+
+            class _ModelObj:
+                def __init__(self, **kw):
+                    self.__dict__.update(kw)
+
+            wrapper._oci = SimpleNamespace(
+                core=SimpleNamespace(
+                    models=SimpleNamespace(
+                        LaunchInstanceShapeConfigDetails=_ModelObj,
+                        CreateVnicDetails=_ModelObj,
+                        InstanceSourceViaImageDetails=_ModelObj,
+                        LaunchInstanceDetails=_ModelObj,
+                    )
+                ),
+                retry=SimpleNamespace(NoneRetryStrategy=lambda: None),
+            )
+            wrapper._compute = MagicMock()
+
+            def _capture_launch(details, retry_strategy=None):
+                captured_details.append(details)
+                return SimpleNamespace(
+                    data=SimpleNamespace(
+                        id="ocid1.instance..arm_ok2",
+                        display_name="oci-arm-free",
+                        availability_domain="AD-1",
+                        shape=ARM_SHAPE,
+                        lifecycle_state="PROVISIONING",
+                    )
+                )
+
+            wrapper._compute.launch_instance.side_effect = _capture_launch
+            wrapper.launch_instance(cfg, "AD-1", "ssh-ed25519 AAAA test@host")
+            self.assertEqual(captured_details[0].source_details.image_id, "ocid1.image..resolved_arm")
+            self.assertEqual(captured_details[0].source_details.boot_volume_size_in_gbs, 150)
+
     def test_realtime_silent_report_and_freshness_label(self) -> None:
         token = "tok_realtime_123456"
         relayed_events: list[dict] = []
