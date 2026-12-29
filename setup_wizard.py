@@ -43,6 +43,7 @@ def build_node_config_dict(
     ssh_private_key_file: str = "~/.ssh/oci_target_ed25519",
     heartbeat_push_minutes: float = 30.0,
     heartbeat_interval_hours: float = 24.0,
+    report_every_attempts: int = 1,
 ) -> dict[str, Any]:
     """Build config.yaml dictionary in Bot-relay mode (no Telegram Bot Token on jump host)."""
     if login_mode not in ("ssh_key", "password", "both"):
@@ -100,6 +101,7 @@ def build_node_config_dict(
             "token": token.strip(),
             "node_name": node_name,
             "heartbeat_push_minutes": float(heartbeat_push_minutes),
+            "report_every_attempts": int(report_every_attempts),
             "enable_oci_tags": False,
         },
         "runtime": {

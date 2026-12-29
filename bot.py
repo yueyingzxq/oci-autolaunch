@@ -153,7 +153,8 @@ def _format_node_card(
     started_dt = _parse_iso_utc(node.get("started_at")) or _parse_iso_utc(
         node.get("created_at")
     )
-    stale_min = (now - recv_dt).total_seconds() / 60.0 if recv_dt else None
+    stale_sec = (now - recv_dt).total_seconds() if recv_dt else None
+    stale_min = stale_sec / 60.0 if stale_sec is not None else None
     uptime_sec = (now - started_dt).total_seconds() if started_dt else None
 
     is_offline = (
@@ -191,8 +192,11 @@ def _format_node_card(
         time_parts: list[str] = []
         if uptime_sec is not None:
             time_parts.append(f"已运行 {format_duration(uptime_sec)}")
-        if stale_min is not None:
-            time_parts.append(f"心跳于 {int(stale_min)} 分钟前")
+        if stale_sec is not None:
+            if stale_sec < 60:
+                time_parts.append(f"更新于 {max(0, int(stale_sec))} 秒前")
+            else:
+                time_parts.append(f"更新于 {int(stale_sec // 60)} 分钟前")
         if time_parts:
             lines.append("• " + " | ".join(time_parts))
         if detailed and node.get("last_status"):
@@ -504,7 +508,7 @@ def run_bot(config_path: str) -> int:
             "<b>3 步轻松开始：</b>\n"
             "1. 点「➕ 新建抢机节点」，获取专属一键部署命令\n"
             "2. 在你自己 OCI 账号开一台低配 AMD 机，SSH 进去粘贴执行（交互向导会自动配好凭证、VCN 网络、IPv4 全放行和抢机服务）\n"
-            "3. 关掉 SSH，静等通知：<b>每 30 分钟静默心跳</b>（异常失联主动告警）、<b>每天 1 次运行汇报</b>、<b>抢到立刻通知</b>\n\n"
+            "3. 关掉 SSH，静等通知：<b>每轮抢机静默同步实时次数</b>（随时可查实时进度）、<b>失联主动告警</b>、<b>每天 1 次运行汇报</b>、<b>抢到立刻通知</b>\n\n"
             "<b>命令列表：</b>\n"
             "/new_node — 新建节点并生成部署命令\n"
             "/status [节点名] — 查看节点抢机进度与明细\n"

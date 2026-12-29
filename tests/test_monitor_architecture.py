@@ -502,6 +502,7 @@ class TestSetupWizardHelpers(unittest.TestCase):
         self.assertFalse(cfg_dict["telegram"]["enabled"])
         self.assertEqual(cfg_dict["report"]["bot_url"], "https://oci.example.com")
         self.assertEqual(cfg_dict["report"]["heartbeat_push_minutes"], 30.0)
+        self.assertEqual(cfg_dict["report"]["report_every_attempts"], 1)
         self.assertEqual(cfg_dict["rate_limit"]["heartbeat_interval_hours"], 24.0)
         self.assertTrue(cfg_dict["enforce_free_tier_limits"])
 
@@ -512,7 +513,122 @@ class TestSetupWizardHelpers(unittest.TestCase):
             p.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
             loaded = load_config(str(p))
             self.assertEqual(loaded.report.resolved_report_url, "https://oci.example.com/api/report")
+            self.assertEqual(loaded.report.report_every_attempts, 1)
             self.assertEqual(len(loaded.effective_targets()), 2)
+
+    def test_realtime_silent_report_and_freshness_label(self) -> None:
+        token = "tok_realtime_123456"
+        relayed_events: list[dict] = []
+        observed_attempts: list[int] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = NodeStore(Path(tmp) / "bot_data")
+            store.create_node(1002, "sg1", token)
+            orig_update = store.update_node_report
+
+            def _capture_update(owner_id: int, node_name: str, payload: dict):
+                observed_attempts.append(int(payload.get("total_attempts", 0) or 0))
+                return orig_update(owner_id, node_name, payload)
+
+            store.update_node_report = _capture_update  # type: ignore[method-assign]
+            srv = StatusReportServer(
+                store=store,
+                host="127.0.0.1",
+                port=0,
+                notify_callback=relayed_events.append,
+            )
+            srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.actual_port}"
+                cfg = AppConfig(
+                    account_label="sg1",
+                    instance=InstanceConfig(
+                        display_name="oci-arm-free",
+                        compartment_id="ocid1.tenancy..t",
+                        availability_domains=["AD-1"],
+                        subnet_id="ocid1.subnet..s",
+                        image_id="ocid1.image..i",
+                        shape=ARM_SHAPE,
+                        ocpus=4,
+                        memory_in_gbs=24,
+                        boot_volume_size_in_gbs=150,
+                        ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                        login_mode="ssh_key",
+                    ),
+                    rate_limit=RateLimitConfig(heartbeat_interval_hours=24),
+                    telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+                    report=ReportConfig(
+                        bot_url=base,
+                        token=token,
+                        node_name="sg1",
+                        heartbeat_push_minutes=30.0,
+                        enable_oci_tags=False,
+                    ),
+                    runtime=RuntimeConfig(
+                        state_dir=str(Path(tmp) / "runner_state"),
+                        log_file=str(Path(tmp) / "runner_logs" / "l.log"),
+                    ),
+                )
+                self.assertEqual(cfg.report.report_every_attempts, 1)
+
+                relay = BotRelayNotifier(bot_url=base, token=token, node_name="sg1")
+                oci_client = MagicMock()
+                oci_client.preflight_check.return_value = (["AD-1"], [])
+                oci_client.find_existing_instance.return_value = None
+                oci_client.launch_instance.side_effect = [
+                    FakeCapErr(),
+                    FakeCapErr(),
+                    FakeCapErr(),
+                    {
+                        "id": "ocid1.inst..arm2",
+                        "display_name": "oci-arm-free",
+                        "availability_domain": "AD-1",
+                        "shape": ARM_SHAPE,
+                        "lifecycle_state": "PROVISIONING",
+                    },
+                ]
+                oci_client.wait_and_get_instance_ips.return_value = {
+                    "lifecycle_state": "RUNNING",
+                    "public_ip": "203.0.113.9",
+                    "private_ip": "10.0.0.9",
+                }
+                # Only 60s between attempts (< 30 min fallback), yet every attempt reports silently
+                ticks = iter([0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0])
+                svc = LauncherService(
+                    cfg=cfg,
+                    oci_client=oci_client,
+                    notifier=relay,
+                    sleep_fn=lambda _: None,
+                    clock_fn=lambda: next(ticks, 400.0),
+                )
+                self.assertEqual(svc.run(), EXIT_SUCCESS)
+
+                # Silent cache received startup (0) plus every attempt (1, 2, 3, 4)
+                self.assertEqual(observed_attempts, [0, 1, 2, 3, 4])
+                # No Telegram heartbeat/progress spam during retries
+                events = [e["event"] for e in relayed_events]
+                self.assertNotIn("heartbeat", events)
+                self.assertEqual(events.count("started"), 1)
+                self.assertEqual(events.count("target_success"), 1)
+
+                # Verify second-level vs minute-level freshness label
+                now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+                node_fresh = {
+                    "node_name": "sg1",
+                    "status": "RUNNING",
+                    "total_attempts": 3,
+                    "target_attempts": 3,
+                    "received_at": (now - timedelta(seconds=25)).isoformat(),
+                    "started_at": (now - timedelta(minutes=5)).isoformat(),
+                }
+                card_sec = bot._format_node_card(node_fresh, detailed=True, now_utc=now)
+                self.assertIn("更新于 25 秒前", card_sec)
+
+                node_min = dict(node_fresh, received_at=(now - timedelta(minutes=5)).isoformat())
+                card_min = bot._format_node_card(node_min, detailed=True, now_utc=now)
+                self.assertIn("更新于 5 分钟前", card_min)
+            finally:
+                srv.stop()
 
 
 class TestBotCommandsAndScripts(unittest.TestCase):

@@ -79,7 +79,7 @@ class ReportConfig:
     runner_name: str = ""
     heartbeat_push_minutes: float = 30.0
     enable_oci_tags: bool = False
-    report_every_attempts: int = 0
+    report_every_attempts: int = 1
 
     @property
     def resolved_report_url(self) -> str:
@@ -278,7 +278,7 @@ def load_config(path: str) -> AppConfig:
         runner_name=node_name,
         heartbeat_push_minutes=float(rep_raw.get("heartbeat_push_minutes", 30.0)),
         enable_oci_tags=bool(rep_raw.get("enable_oci_tags", False)),
-        report_every_attempts=max(0, int(rep_raw.get("report_every_attempts", 0))),
+        report_every_attempts=max(0, int(rep_raw.get("report_every_attempts", 1))),
     )
 
     return AppConfig(
