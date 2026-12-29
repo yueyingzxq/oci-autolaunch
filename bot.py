@@ -196,6 +196,13 @@ def _format_node_card(
         f"• 状态: {label}",
     ]
 
+    acct_dt = _parse_iso_utc(node.get("account_created_at"))
+    if acct_dt is not None:
+        acct_age_days = max(0.0, (now - acct_dt).total_seconds() / 86400.0)
+        lines.append(
+            f"• 账号年龄: <b>{acct_age_days:.1f}</b> 天（创建于 {acct_dt.strftime('%Y-%m-%d')}）"
+        )
+
     if st != "PENDING_SETUP" or node.get("total_attempts", 0):
         total_att = int(node.get("total_attempts", 0) or 0)
         tgt_att = int(node.get("target_attempts", 0) or 0)

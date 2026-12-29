@@ -190,6 +190,7 @@ class TelegramNotifier:
         cfg: AppConfig,
         ads: list[str],
         targets: Sequence[InstanceConfig] | None = None,
+        account_age: str = "",
     ) -> bool:
         rl = cfg.rate_limit
         queue = list(targets) if targets is not None else cfg.effective_targets()
@@ -198,6 +199,7 @@ class TelegramNotifier:
             if cfg.account_label
             else ""
         )
+        age_line = f"账号年龄: <code>{_esc(account_age)}</code>\n" if account_age else ""
         ad_text = ", ".join(_esc(ad) for ad in ads)
 
         if len(queue) == 1:
@@ -216,6 +218,7 @@ class TelegramNotifier:
         msg = (
             "🚀 <b>OCI 自动抢机已启动</b>\n"
             f"{account_line}"
+            f"{age_line}"
             f"{body_lines}"
             f"可用区: <code>{ad_text}</code>\n"
             f"请求间隔: {rl.min_interval_seconds}~{rl.max_interval_seconds} 秒（随机抖动）\n"
@@ -232,6 +235,7 @@ class TelegramNotifier:
         login_info: dict[str, Any] | None = None,
         target_index: int | None = None,
         total_targets: int | None = None,
+        account_age: str = "",
     ) -> bool:
         public_ip = info.get("public_ip") or "待分配/请到控制台查看"
         private_ip = info.get("private_ip") or "N/A"
@@ -249,6 +253,7 @@ class TelegramNotifier:
         account_line = (
             f"账号: <code>{_esc(account_label)}</code>\n" if account_label else ""
         )
+        age_line = f"账号年龄: <code>{_esc(account_age)}</code>\n" if account_age else ""
         ssh_line = (
             f"\nSSH 连接: <code>ssh {_esc(login_user)}@{_esc(public_ip)}</code>"
             if info.get("public_ip")
@@ -265,6 +270,7 @@ class TelegramNotifier:
         msg = (
             f"{title}\n"
             f"{account_line}"
+            f"{age_line}"
             f"实例名称: <code>{_esc(info.get('display_name'))}</code>\n"
             f"OCID: <code>{_esc(info.get('id'))}</code>\n"
             f"规格: <code>{_esc(info.get('shape'))}</code>\n"
@@ -283,10 +289,12 @@ class TelegramNotifier:
         self,
         completed_list: list[dict[str, Any]],
         account_label: str = "",
+        account_age: str = "",
     ) -> bool:
         account_line = (
             f"账号: <code>{_esc(account_label)}</code>\n" if account_label else ""
         )
+        age_line = f"账号年龄: <code>{_esc(account_age)}</code>\n" if account_age else ""
         lines: list[str] = []
         for i, item in enumerate(completed_list, start=1):
             inst = item.get("instance", item)
@@ -299,6 +307,7 @@ class TelegramNotifier:
         msg = (
             "🎉 <b>全部目标实例已抢机完成，服务已停止！</b>\n"
             f"{account_line}"
+            f"{age_line}"
             f"{summary}\n\n"
             "请先验证新实例均可正常 SSH 登录，再在控制台或 Bot 中"
             "<b>终结临时 AMD 跳板机并勾选删除其启动卷</b>。"
@@ -333,10 +342,13 @@ class TelegramNotifier:
         last_status: str,
         account_label: str = "",
         target_name: str = "",
+        account_age: str = "",
     ) -> bool:
         extra = ""
         if account_label:
             extra += f"账号: <code>{_esc(account_label)}</code>\n"
+        if account_age:
+            extra += f"账号年龄: <code>{_esc(account_age)}</code>\n"
         if target_name:
             extra += f"当前目标: <code>{_esc(target_name)}</code>\n"
         msg = (

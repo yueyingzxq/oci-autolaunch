@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import AppConfig, InstanceConfig, resolve_ssh_public_key, validate_config
-from .oci_billing import check_trial_credit_eligibility, evaluate_trial_expiry_deadline
+from .oci_billing import (
+    check_trial_credit_eligibility,
+    evaluate_trial_expiry_deadline,
+    format_account_age,
+    get_account_created_at_iso,
+)
 from .oci_errors import ErrorAction, classify_error
 from .presets import FREE_SHAPES
 from .telegram_notifier import TelegramNotifier, _esc, format_duration
@@ -234,12 +239,14 @@ class LauncherService:
         rate_limit_hits: int,
         last_status: str,
         target_name: str = "",
+        account_age: str = "",
     ) -> float:
         hours = self.cfg.rate_limit.heartbeat_interval_hours
         if hours <= 0:
             return last_heartbeat
         now = self._clock()
         if now - last_heartbeat >= hours * 3600:
+            extra_kw: dict[str, Any] = {"account_age": account_age} if account_age else {}
             self.notifier.notify_heartbeat(
                 attempts=attempts,
                 elapsed_seconds=now - start_time,
@@ -247,6 +254,7 @@ class LauncherService:
                 last_status=last_status,
                 account_label=self.cfg.account_label,
                 target_name=target_name,
+                **extra_kw,
             )
             return now
         return last_heartbeat
@@ -277,11 +285,13 @@ class LauncherService:
         elapsed_seconds: float,
         target_index: int,
         total_targets: int,
+        account_age: str = "",
     ) -> None:
+        extra_kw: dict[str, Any] = {"account_age": account_age} if account_age else {}
         # Preserve exact positional/keyword call signature for single-instance legacy tests
         if total_targets == 1 and not self.cfg.account_label and not merged.get("login_password"):
             self.notifier.notify_success(
-                merged, attempts=attempts, elapsed_seconds=elapsed_seconds
+                merged, attempts=attempts, elapsed_seconds=elapsed_seconds, **extra_kw
             )
             return
         self.notifier.notify_success(
@@ -296,6 +306,7 @@ class LauncherService:
             ),
             target_index=target_index,
             total_targets=total_targets,
+            **extra_kw,
         )
 
     def _notify_fatal_compat(self, reason: str, detail: str) -> None:
@@ -454,6 +465,7 @@ class LauncherService:
             "total_attempts": int(raw.get("total_attempts", 0) or 0),
             "total_429": int(raw.get("total_429", 0) or 0),
             "started_at_iso": str(raw.get("started_at_iso") or _utc_now_iso()),
+            "account_created_at": str(raw.get("account_created_at") or ""),
             "target_attempts": {
                 str(k): int(v or 0)
                 for k, v in (raw.get("target_attempts") or {}).items()
@@ -546,6 +558,7 @@ class LauncherService:
                 "done_progress": f"{done_count}/{total_targets}",
                 "last_status": last_status[:200],
                 "started_at": stats["started_at_iso"],
+                "account_created_at": str(stats.get("account_created_at") or ""),
                 "updated_at": updated_at,
                 "created_instances": completed_list,
                 "completed_targets": completed_list,
@@ -665,6 +678,14 @@ class LauncherService:
         start_time = self._clock()
         last_heartbeat = start_time
         stats = self._load_stats()
+        if not stats.get("account_created_at"):
+            stats["account_created_at"] = get_account_created_at_iso(self.oci_client)
+
+        def _current_account_age() -> str:
+            return format_account_age(
+                stats.get("account_created_at"), now_utc=self._utc_now()
+            )
+
         targets_by_name = {t.display_name: t for t in targets}
         target_index_map = {t.display_name: i for i, t in enumerate(targets, start=1)}
 
@@ -782,10 +803,14 @@ class LauncherService:
             rl.min_interval_seconds,
             rl.max_interval_seconds,
         )
+        start_age = _current_account_age()
+        start_kw: dict[str, Any] = {"account_age": start_age} if start_age else {}
         if is_multi:
-            self.notifier.notify_started(self.cfg, ads, targets=active_targets)
+            self.notifier.notify_started(
+                self.cfg, ads, targets=active_targets, **start_kw
+            )
         else:
-            self.notifier.notify_started(self.cfg, ads)
+            self.notifier.notify_started(self.cfg, ads, **start_kw)
 
         first_target = active_targets[0]
         last_status = "启动中"
@@ -1081,6 +1106,7 @@ class LauncherService:
                     rate_limit_hits=total_429,
                     last_status=last_status,
                     target_name=target.display_name,
+                    account_age=_current_account_age(),
                 )
                 cursor = next_cursor
                 self._sleep_interruptibly(sleep_seconds)
@@ -1152,6 +1178,7 @@ class LauncherService:
                     elapsed_seconds=total_elapsed,
                     target_index=1,
                     total_targets=1,
+                    account_age=_current_account_age(),
                 )
                 summary_list = [
                     _serialize_completed_instance(target, merged_for_disk, attempts=attempts)
@@ -1201,6 +1228,7 @@ class LauncherService:
                 elapsed_seconds=total_elapsed,
                 target_index=idx,
                 total_targets=len(targets),
+                account_age=_current_account_age(),
             )
             summary_list = _completed_specs_snapshot()
             next_name = (
@@ -1247,8 +1275,12 @@ class LauncherService:
             return EXIT_SUCCESS
 
         if is_multi and not active_targets:
+            done_age = _current_account_age()
+            done_kw: dict[str, Any] = {"account_age": done_age} if done_age else {}
             self.notifier.notify_all_completed(
-                list(completed_targets.values()), account_label=self.cfg.account_label
+                list(completed_targets.values()),
+                account_label=self.cfg.account_label,
+                **done_kw,
             )
             logger.info("全部 %d 台目标实例已抢机完成，服务退出。", len(targets))
             completed_ids = {

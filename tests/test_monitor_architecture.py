@@ -1472,6 +1472,93 @@ class TestTrialExpirySafetyNet(unittest.TestCase):
             client.terminate_instance.assert_not_called()
             self.assertTrue(any("安全保护拦截" in str(c) for c in notifier.send_message.call_args_list))
 
+    def test_account_age_in_notifications_and_status_card(self) -> None:
+        from src.oci_billing import format_account_age, get_account_created_at_iso
+        from src.telegram_notifier import TelegramNotifier
+
+        now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+        created = now - timedelta(days=12.4)
+        age_str = format_account_age(created.isoformat(), now_utc=now)
+        self.assertIn("12.4 天", age_str)
+        self.assertIn("2026-12-17", age_str)
+        self.assertEqual(format_account_age(""), "")
+
+        billing_client = self._mock_billing_client(created_at=created)
+        self.assertEqual(get_account_created_at_iso(billing_client), created.isoformat())
+
+        # Check TelegramNotifier & BotRelayNotifier include 账号年龄 line
+        for notifier in (
+            TelegramNotifier(enabled=False, bot_token="", chat_id=""),
+            BotRelayNotifier(bot_url="http://127.0.0.1:9", token="t", node_name="n"),
+        ):
+            captured: list[str] = []
+            notifier.send_message = lambda text, *a, **kw: (captured.append(text), True)[1]  # type: ignore[method-assign]
+            cfg_dummy = AppConfig(
+                account_label="n",
+                instance=InstanceConfig(display_name="arm", shape=ARM_SHAPE, ocpus=4, memory_in_gbs=24, boot_volume_size_in_gbs=150),
+            )
+            notifier.notify_started(cfg_dummy, ["AD-1"], account_age=age_str)
+            notifier.notify_success({"display_name": "arm", "id": "i1", "shape": ARM_SHAPE}, 3, 100.0, account_label="n", account_age=age_str)
+            notifier.notify_heartbeat(10, 86400.0, 0, "ok", account_label="n", account_age=age_str)
+            notifier.notify_all_completed([{"instance": {"display_name": "arm", "shape": ARM_SHAPE, "public_ip": "1.2.3.4"}}], account_label="n", account_age=age_str)
+            self.assertEqual(len(captured), 4)
+            for msg in captured:
+                self.assertIn("账号年龄:", msg)
+                self.assertIn("12.4 天", msg)
+
+        # End-to-end: LauncherService -> StatusReportServer -> Bot card renders account age
+        with tempfile.TemporaryDirectory() as tmp:
+            token = "tok_age_e2e_123456"
+            relayed: list[dict] = []
+            store = NodeStore(Path(tmp) / "bot_data")
+            store.create_node(1004, "age-node", token)
+            srv = StatusReportServer(store=store, host="127.0.0.1", port=0, notify_callback=relayed.append)
+            srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.actual_port}"
+                cfg = AppConfig(
+                    account_label="age-node",
+                    instance=InstanceConfig(
+                        display_name="oci-arm-free",
+                        compartment_id="ocid1.tenancy..t",
+                        availability_domains=["AD-1"],
+                        subnet_id="ocid1.subnet..s",
+                        image_id="ocid1.image..i",
+                        shape=ARM_SHAPE,
+                        ocpus=4,
+                        memory_in_gbs=24,
+                        boot_volume_size_in_gbs=150,
+                        ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+                    ),
+                    rate_limit=RateLimitConfig(heartbeat_interval_hours=24),
+                    telegram=TelegramConfig(enabled=False, bot_token="", chat_id=""),
+                    report=ReportConfig(bot_url=base, token=token, node_name="age-node", enable_oci_tags=False),
+                    runtime=RuntimeConfig(state_dir=str(Path(tmp) / "state"), log_file=str(Path(tmp) / "logs" / "l.log")),
+                )
+                client = self._mock_billing_client(created_at=created)
+                client.launch_instance.return_value = {
+                    "id": "ocid1.instance..arm_age",
+                    "display_name": "oci-arm-free",
+                    "availability_domain": "AD-1",
+                    "shape": ARM_SHAPE,
+                    "lifecycle_state": "PROVISIONING",
+                }
+                client.wait_and_get_instance_ips.return_value = {"lifecycle_state": "RUNNING", "public_ip": "198.51.100.40"}
+                relay = BotRelayNotifier(bot_url=base, token=token, node_name="age-node")
+                svc = LauncherService(cfg=cfg, oci_client=client, notifier=relay, sleep_fn=lambda _: None, clock_fn=lambda: 100.0, utc_now_fn=lambda: now)
+                self.assertEqual(svc.run(), EXIT_SUCCESS)
+
+                started_evt = next(e for e in relayed if e["event"] == "started")
+                succ_evt = next(e for e in relayed if e["event"] == "target_success")
+                self.assertIn("12.4 天", started_evt["text"])
+                self.assertIn("12.4 天", succ_evt["text"])
+
+                node = store.get_node(1004, "age-node")
+                card = bot._format_node_card(node, detailed=True, now_utc=now)
+                self.assertIn("账号年龄: <b>12.4</b> 天（创建于 2026-12-17）", card)
+            finally:
+                srv.stop()
+
 
 class TestBotCommandsAndScripts(unittest.TestCase):
     def test_register_bot_commands_role_based_and_fault_tolerant(self) -> None:

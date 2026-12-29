@@ -318,3 +318,30 @@ def evaluate_trial_expiry_deadline(
         "cutoff_utc": None,
         "hours_remaining": None,
     }
+
+
+def get_account_created_at_iso(oci_client: Any) -> str:
+    """Best-effort query returning the account creation timestamp as ISO UTC string."""
+    get_raw = getattr(oci_client, "get_raw_config_and_oci", None)
+    if not callable(get_raw):
+        return ""
+    try:
+        config, oci_mod = get_raw()
+        dt = _get_account_created_at(config, oci_mod)
+    except Exception as exc:
+        logger.debug("查询账号创建日期失败（忽略）: %s", exc)
+        return ""
+    return dt.isoformat() if dt is not None else ""
+
+
+def format_account_age(
+    created_at_iso: str | None,
+    now_utc: datetime | None = None,
+) -> str:
+    """Format account age for display in notifications, e.g. '12.3 天（创建于 2026-12-17）'."""
+    dt = _parse_iso_utc(created_at_iso)
+    if dt is None:
+        return ""
+    now = _to_utc(now_utc) or datetime.now(timezone.utc)
+    age_days = max(0.0, (now - dt).total_seconds() / 86400.0)
+    return f"{age_days:.1f} 天（创建于 {dt.strftime('%Y-%m-%d')}）"

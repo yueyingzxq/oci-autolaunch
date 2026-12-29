@@ -102,6 +102,7 @@ def _sanitize_report(raw: dict[str, Any]) -> dict[str, Any]:
         "done_progress": str(raw.get("done_progress", ""))[:32],
         "last_status": str(raw.get("last_status", ""))[:200],
         "started_at": str(raw.get("started_at", ""))[:64],
+        "account_created_at": str(raw.get("account_created_at", "") or "")[:64],
         "updated_at": str(raw.get("updated_at", ""))[:64],
         "received_at": _utc_now_iso(),
         "completed_targets": completed_clean,
