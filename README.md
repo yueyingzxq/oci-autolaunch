@@ -35,9 +35,12 @@ nano bot_config.yaml && chmod 600 bot_config.yaml
 # 启动服务并验证
 sudo systemctl enable --now oci-bot
 curl https://oci.example.com/health   # 或 http://<IP>:18765/health
+
+# 日常一键拉取更新并自动重启 Bot 服务
+bash ~/oci-autolaunch/deploy/update_bot.sh
 ```
 
-> 启用 Caddy HTTPS 域名模式请放行 TCP `80` / `443`；IP 直连模式请放行 TCP `18765`。
+> 启用 Caddy HTTPS 域名模式请放行 TCP `80` / `443`；IP 直连模式请放行 TCP `18765`。Bot 启动时会自动向 Telegram 注册按角色区分的 `/` 命令补全菜单（普通用户与管理员看到的命令列表不同）。
 
 ### Bot 常用命令（仅限私聊）
 - `/myid` — 所有人可用，查看自己的 Telegram User ID

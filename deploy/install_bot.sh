@@ -26,6 +26,9 @@ echo "=== 安装 OCI 零信任纯监控 Telegram Bot ==="
 echo "项目目录: ${APP_DIR}"
 echo "运行用户: ${CURRENT_USER}"
 
+git -C "${APP_DIR}" config core.fileMode false 2>/dev/null || true
+chmod +x "${APP_DIR}"/deploy/*.sh 2>/dev/null || true
+
 if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import venv, ensurepip" >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -qq
@@ -113,6 +116,12 @@ sudo cp "${TMP_SERVICE}" "${SERVICE_TARGET}"
 rm -f "${TMP_SERVICE}"
 sudo systemctl daemon-reload
 
+if sudo systemctl is-active --quiet oci-bot; then
+  echo "检测到 oci-bot 已在运行，正在自动重启以加载最新版本..."
+  sudo systemctl restart oci-bot
+  echo "✅ oci-bot 已自动重启！"
+fi
+
 echo ""
 echo "=== Bot 安装完成！==="
 echo "上报地址已设置为: ${PUBLIC_URL}"
@@ -120,8 +129,10 @@ echo ""
 echo "请按顺序操作："
 echo "1. 检查并填入 telegram.bot_token 与 admin_user_ids："
 echo "   nano ${APP_DIR}/bot_config.yaml && chmod 600 ${APP_DIR}/bot_config.yaml"
-echo "2. 启动服务："
+echo "2. 首次启动服务（如已自动重启可跳过）："
 echo "   sudo systemctl enable --now oci-bot"
 echo "   sudo journalctl -u oci-bot -f"
-echo "3. 验证健康接口："
+echo "3. 后续一键拉取更新并自动重启："
+echo "   bash ${APP_DIR}/deploy/update_bot.sh"
+echo "4. 验证健康接口："
 echo "   curl ${PUBLIC_URL}/health"

@@ -26,6 +26,73 @@ DEFAULT_QUICK_SETUP_URL = (
 )
 STATE_NODE_NAME = 1
 
+USER_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("start", "打开主菜单"),
+    ("new_node", "新建抢机节点并生成一键部署命令"),
+    ("status", "查看节点抢机状态与进度"),
+    ("nodes", "管理我的节点（重置Token/移除）"),
+    ("myid", "查看我的 Telegram User ID"),
+)
+ADMIN_EXTRA_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("grant", "授权好友使用（仅管理员）"),
+    ("revoke", "撤销好友授权（仅管理员）"),
+    ("users", "查看授权名单（仅管理员）"),
+)
+
+
+async def register_bot_commands(
+    bot_api: Any,
+    admin_ids: set[int],
+    *,
+    command_cls: Any = None,
+    default_scope: Any = None,
+    private_scope: Any = None,
+    chat_scope_cls: Any = None,
+) -> None:
+    """Register role-based Telegram '/' command hints (regular users vs. admins)."""
+    if (
+        command_cls is None
+        or default_scope is None
+        or private_scope is None
+        or chat_scope_cls is None
+    ):
+        from telegram import (
+            BotCommand,
+            BotCommandScopeAllPrivateChats,
+            BotCommandScopeChat,
+            BotCommandScopeDefault,
+        )
+
+        command_cls = command_cls or BotCommand
+        default_scope = default_scope or BotCommandScopeDefault()
+        private_scope = private_scope or BotCommandScopeAllPrivateChats()
+        chat_scope_cls = chat_scope_cls or BotCommandScopeChat
+
+    user_cmds = [command_cls(cmd, desc) for cmd, desc in USER_BOT_COMMANDS]
+    admin_cmds = user_cmds + [
+        command_cls(cmd, desc) for cmd, desc in ADMIN_EXTRA_COMMANDS
+    ]
+
+    try:
+        await bot_api.set_my_commands(user_cmds, scope=default_scope)
+        await bot_api.set_my_commands(user_cmds, scope=private_scope)
+    except Exception as exc:
+        logger.warning("注册默认 Telegram 命令菜单失败: %s", exc)
+
+    for uid in sorted(admin_ids):
+        try:
+            await bot_api.set_my_commands(
+                admin_cmds, scope=chat_scope_cls(chat_id=uid)
+            )
+        except Exception as exc:
+            logger.warning("为管理员 %s 注册命令菜单失败: %s", uid, exc)
+
+    logger.info(
+        "已注册 Telegram 命令菜单 (普通用户 %d 条, 管理员 %d 人)",
+        len(USER_BOT_COMMANDS),
+        len(admin_ids),
+    )
+
 
 def load_bot_config(path: str) -> dict[str, Any]:
     cfg_path = Path(path).expanduser().resolve()
@@ -285,6 +352,7 @@ def run_bot(config_path: str) -> int:
     async def _post_init(app_obj: Application) -> None:
         loop_holder["loop"] = asyncio.get_running_loop()
         app_holder["app"] = app_obj
+        await register_bot_commands(app_obj.bot, admin_ids)
         if report_server is not None:
             report_server.start()
         watchdog_task["task"] = asyncio.create_task(_offline_watchdog_loop(app_obj))

@@ -479,5 +479,59 @@ class TestSetupWizardHelpers(unittest.TestCase):
             self.assertEqual(len(loaded.effective_targets()), 2)
 
 
+class TestBotCommandsAndScripts(unittest.TestCase):
+    def test_register_bot_commands_role_based_and_fault_tolerant(self) -> None:
+        import asyncio
+
+        calls: list[tuple[list[tuple[str, str]], object]] = []
+
+        class _Cmd:
+            def __init__(self, command: str, description: str) -> None:
+                self.command = command
+                self.description = description
+
+        class _ChatScope:
+            def __init__(self, chat_id: int) -> None:
+                self.kind = "chat"
+                self.chat_id = chat_id
+
+        class _FakeBot:
+            async def set_my_commands(self, commands, scope=None) -> None:
+                if getattr(scope, "chat_id", None) == 222:
+                    raise RuntimeError("chat not found")
+                calls.append(([(c.command, c.description) for c in commands], scope))
+
+        default_scope = SimpleNamespace(kind="default")
+        private_scope = SimpleNamespace(kind="private")
+
+        asyncio.run(
+            bot.register_bot_commands(
+                _FakeBot(),
+                {333, 222, 111},
+                command_cls=_Cmd,
+                default_scope=default_scope,
+                private_scope=private_scope,
+                chat_scope_cls=_ChatScope,
+            )
+        )
+
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0][1], default_scope)
+        self.assertEqual(calls[0][0], list(bot.USER_BOT_COMMANDS))
+        self.assertEqual(calls[1][1], private_scope)
+        self.assertEqual(calls[1][0], list(bot.USER_BOT_COMMANDS))
+
+        expected_admin = list(bot.USER_BOT_COMMANDS + bot.ADMIN_EXTRA_COMMANDS)
+        admin_chat_ids = [getattr(c[1], "chat_id") for c in calls[2:]]
+        self.assertEqual(admin_chat_ids, [111, 333])
+        self.assertEqual(calls[2][0], expected_admin)
+        self.assertEqual(calls[3][0], expected_admin)
+
+    def test_deploy_scripts_use_lf_line_endings(self) -> None:
+        for script_name in ("install_bot.sh", "update_bot.sh"):
+            raw = (PROJECT_ROOT / "deploy" / script_name).read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"{script_name} contains CRLF line endings")
+
+
 if __name__ == "__main__":
     unittest.main()
